@@ -76,7 +76,7 @@ def validate_public_url(url: str, resolve_dns: bool = True) -> str:
             raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
         for info in infos:
             ip_addr = info[4][0]
-            if _is_forbidden_ip(ip_addr):
+            if _is_forbidden_ip(str(ip_addr)):
                 raise ValueError(f"Hostname '{host}' resolves to blocked internal IP '{ip_addr}'.")
 
     return cleaned

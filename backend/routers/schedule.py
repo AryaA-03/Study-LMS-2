@@ -295,15 +295,24 @@ def toggle_allocation(
 
     new_completed = 0 if row["is_completed"] else 1
     completed_at = datetime.now().isoformat() if new_completed else None
-    new_status = "completed" if new_completed else "pending"
 
     db.execute(
         "UPDATE schedule_allocations SET is_completed = ?, completed_at = ? WHERE id = ?;",
         (new_completed, completed_at, allocation_id),
     )
     db.execute(
-        "UPDATE lessons SET status = ?, completed_at = ? WHERE id = ?;",
-        (new_status, completed_at, row["lesson_id"]),
+        """
+        UPDATE lessons SET status = CASE WHEN EXISTS (
+            SELECT 1 FROM schedule_allocations
+            WHERE lesson_id = lessons.id AND is_skipped = 0 AND is_completed = 0
+        ) THEN 'pending' ELSE 'completed' END,
+        completed_at = CASE WHEN EXISTS (
+            SELECT 1 FROM schedule_allocations
+            WHERE lesson_id = lessons.id AND is_skipped = 0 AND is_completed = 0
+        ) THEN NULL ELSE ? END
+        WHERE id = ?;
+        """,
+        (completed_at, row["lesson_id"]),
     )
     db.commit()
     logger.info(f"[Schedule] Toggled allocation {allocation_id} completion: {bool(new_completed)}")
@@ -493,7 +502,7 @@ def replan_schedule(
     today = default_clock()
     if req.num_study_days is not None and req.num_study_days > 0:
         d = today
-        study_dates = []
+        study_dates: List[date] = []
         while len(study_dates) < req.num_study_days:
             if not is_rest_day(d, rest_days):
                 study_dates.append(d)
@@ -658,7 +667,7 @@ def replan_schedule(
 def undo_last_replan(course_id: str, db: sqlite3.Connection = Depends(get_db)):
     """Restores the most recent schedule snapshot in one click."""
     snapshot = db.execute(
-        "SELECT * FROM schedule_snapshots WHERE course_id = ? ORDER BY created_at DESC LIMIT 1;",
+        "SELECT * FROM schedule_snapshots WHERE course_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1;",
         (course_id,),
     ).fetchone()
 
@@ -679,6 +688,8 @@ def undo_last_replan(course_id: str, db: sqlite3.Connection = Depends(get_db)):
                 target_date = ?,
                 revision_buffer_days = ?,
                 schedule_strategy = ?,
+                num_study_days = ?,
+                preferred_daily_minutes = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?;
             """,
@@ -689,6 +700,8 @@ def undo_last_replan(course_id: str, db: sqlite3.Connection = Depends(get_db)):
                 course_state.get("target_date"),
                 course_state.get("revision_buffer_days"),
                 course_state.get("schedule_strategy", "paced"),
+                course_state.get("num_study_days"),
+                course_state.get("preferred_daily_minutes", course_state.get("minutes_per_day")),
                 course_id,
             ),
         )
@@ -742,6 +755,8 @@ def save_snapshot(
             "target_date": course_row["target_date"],
             "revision_buffer_days": course_row["revision_buffer_days"],
             "schedule_strategy": strategy,
+            "num_study_days": course_row["num_study_days"],
+            "preferred_daily_minutes": course_row["preferred_daily_minutes"],
         },
         "allocations": allocations,
     }

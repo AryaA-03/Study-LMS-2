@@ -97,7 +97,7 @@ def test_complete_study_workflow_contract(e2e_client):
     # 4. Schedule generate, toggle, skip, undo, replan
     sched = client.post(f"/api/courses/{cid}/schedule/generate")
     assert sched.status_code == 200
-    day0 = sched.json()["days"][0]
+    day0 = next(day for day in sched.json()["days"] if day["allocations"])
     assert "total_effective_minutes" in day0
     alloc_id = day0["allocations"][0]["id"]
 

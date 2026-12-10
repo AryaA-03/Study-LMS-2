@@ -1,24 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  Database,
-  Download,
-  FileText,
-  Globe,
-  Loader2,
-  Play,
-  Printer,
-  RefreshCw,
-  Search,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-  Youtube,
-  Zap,
-} from 'lucide-react';
-import { api, Course, CramSheet, JobStatus, Quiz, QuizSubmitResult, SystemSettings } from '../../api/client';
-import { formatSecToPill, MarkdownView } from '../MarkdownView';
+import React, { useId } from 'react';
+import { X } from 'lucide-react';
 
 export const ModalShell: React.FC<{
   title: string;
@@ -26,34 +7,38 @@ export const ModalShell: React.FC<{
   onClose: () => void;
   wide?: boolean;
   children: React.ReactNode;
-}> = ({ title, subtitle, onClose, wide, children }) => (
-  <div
-    className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
-    onClick={onClose}
-  >
+}> = ({ title, subtitle, onClose, wide, children }) => {
+  const heading = useId();
+  return (
     <div
-      className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-2xl ${
-        wide ? 'max-w-4xl' : 'max-w-xl'
-      }`}
-      onClick={(e) => e.stopPropagation()}
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      onClick={onClose}
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
-        <div>
-          <h2 className="text-sm font-bold text-[var(--fg-primary)]">{title}</h2>
-          {subtitle && <p className="text-xs text-[var(--fg-secondary)]">{subtitle}</p>}
+      <div role="dialog" aria-modal="true" aria-labelledby={heading}
+        className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-2xl ${
+          wide ? 'max-w-4xl' : 'max-w-xl'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div>
+            <h2 id={heading} className="text-sm font-bold text-[var(--fg-primary)]">{title}</h2>
+            {subtitle && <p className="text-xs text-[var(--fg-secondary)]">{subtitle}</p>}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-lg p-1.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-lg p-1.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex-1 overflow-y-auto p-5">{children}</div>
       </div>
-      <div className="flex-1 overflow-y-auto p-5">{children}</div>
     </div>
-  </div>
-);
+  );
+};
 
 export const CREATOR_PRESETS = [
   {

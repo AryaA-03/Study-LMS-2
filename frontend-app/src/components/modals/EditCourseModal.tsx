@@ -1,24 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  Database,
-  Download,
-  FileText,
-  Globe,
-  Loader2,
-  Play,
-  Printer,
-  RefreshCw,
-  Search,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-  Youtube,
-  Zap,
-} from 'lucide-react';
-import { api, Course, CramSheet, JobStatus, Quiz, QuizSubmitResult, SystemSettings } from '../../api/client';
-import { formatSecToPill, MarkdownView } from '../MarkdownView';
+import React, { useState } from 'react';
+import { Loader2, Trash2 } from 'lucide-react';
+import { api, Course } from '../../api/client';
 
 import { ModalShell } from './ModalShell';
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -26,7 +8,7 @@ const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Satur
 export const EditCourseModal: React.FC<{
   course: Course;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (finishChange?: string) => void;
   onDeleted: () => void;
   onToast: (msg: string) => void;
 }> = ({ course, onClose, onSaved, onDeleted, onToast }) => {
@@ -45,8 +27,7 @@ export const EditCourseModal: React.FC<{
   const handleSave = async () => {
     setSaving(true);
     try {
-      await api.updateCourse(course.id, {
-        title: title.trim() || course.title,
+      const result = await api.replanSchedule(course.id, 'normal', {
         target_date: targetDate,
         minutes_per_day: minutesPerDay,
         preferred_daily_minutes: minutesPerDay,
@@ -55,9 +36,11 @@ export const EditCourseModal: React.FC<{
         schedule_strategy: strategy,
         rest_days: restDays,
       });
-      await api.replanSchedule(course.id, 'normal').catch(() => {});
-      onToast('Course timings updated & schedule repacked instantly!');
-      onSaved();
+      const newTitle = title.trim();
+      if (newTitle && newTitle !== course.title) await api.updateCourse(course.id, { title: newTitle });
+      onToast('Course timings updated');
+      const finish = result.diff.new_finish_date;
+      onSaved(finish ? `Finish: ${finish}` : undefined);
       onClose();
     } catch (e: any) {
       onToast(`Update failed: ${e.message}`);
@@ -91,6 +74,7 @@ export const EditCourseModal: React.FC<{
         <div>
           <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Course Title</label>
           <input
+            aria-label="Course Title"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -102,6 +86,7 @@ export const EditCourseModal: React.FC<{
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Exam Target Date</label>
             <input
               type="date"
+              aria-label="Exam Target Date"
               value={targetDate}
               onChange={(e) => setTargetDate(e.target.value)}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -114,6 +99,7 @@ export const EditCourseModal: React.FC<{
               min={15}
               max={480}
               step={15}
+              aria-label="Daily Study Budget (min)"
               value={minutesPerDay}
               onChange={(e) => setMinutesPerDay(parseInt(e.target.value || '60', 10))}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -125,6 +111,7 @@ export const EditCourseModal: React.FC<{
           <div>
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Playback Speed</label>
             <select
+              aria-label="Playback Speed"
               value={speed}
               onChange={(e) => setSpeed(parseFloat(e.target.value))}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[var(--fg-primary)]"
@@ -140,6 +127,7 @@ export const EditCourseModal: React.FC<{
               type="number"
               min={0}
               max={14}
+              aria-label="Revision Buffer"
               value={bufferDays}
               onChange={(e) => setBufferDays(parseInt(e.target.value || '0', 10))}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[var(--fg-primary)]"
@@ -148,6 +136,7 @@ export const EditCourseModal: React.FC<{
           <div>
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Strategy</label>
             <select
+              aria-label="Strategy"
               value={strategy}
               onChange={(e) => setStrategy(e.target.value as 'paced' | 'fixed')}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[var(--fg-primary)]"

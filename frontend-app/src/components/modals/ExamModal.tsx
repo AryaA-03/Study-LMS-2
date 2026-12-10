@@ -1,24 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  Database,
-  Download,
-  FileText,
-  Globe,
-  Loader2,
-  Play,
-  Printer,
-  RefreshCw,
-  Search,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-  Youtube,
-  Zap,
-} from 'lucide-react';
-import { api, Course, CramSheet, JobStatus, Quiz, QuizSubmitResult, SystemSettings } from '../../api/client';
-import { formatSecToPill, MarkdownView } from '../MarkdownView';
+import { Loader2, Play } from 'lucide-react';
+import { api, Quiz, QuizSubmitResult } from '../../api/client';
+import { formatSecToPill } from '../MarkdownView';
 
 import { ModalShell } from './ModalShell';
 
@@ -26,12 +9,13 @@ export const ExamModal: React.FC<{
   courseId: string;
   mode: 'diagnostic' | 'mock_exam';
   onClose: () => void;
-  onSeekTimestamp: (sec: number) => void;
+  onSeekTimestamp: (sec: number, lessonId?: string) => void;
   onScheduleChanged: () => void;
   onToast: (msg: string) => void;
 }> = ({ courseId, mode, onClose, onSeekTimestamp, onScheduleChanged, onToast }) => {
   const [quiz, setQuiz] = useState<Quiz | null>(null);
   const [answers, setAnswers] = useState<Record<string, number>>({});
+  const [writtenAnswers, setWrittenAnswers] = useState<Record<string, string>>({});
   const [result, setResult] = useState<QuizSubmitResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [elapsed, setElapsed] = useState(0);
@@ -55,11 +39,14 @@ export const ExamModal: React.FC<{
     return () => clearInterval(t);
   }, [quiz, result]);
 
+  const submittedAtDeadline = React.useRef(false);
+  const remaining = Math.max(0, 120 - elapsed);
+
   const handleSubmit = async () => {
     if (!quiz) return;
     setLoading(true);
     try {
-      const res = await api.submitQuiz(courseId, quiz.id, answers, {}, elapsed);
+      const res = await api.submitQuiz(courseId, quiz.id, answers, writtenAnswers, elapsed);
       setResult(res);
       if (res.schedule_updated) onScheduleChanged();
       onToast(
@@ -74,12 +61,19 @@ export const ExamModal: React.FC<{
     }
   };
 
+  useEffect(() => {
+    if (mode === 'diagnostic' && quiz && !result && !loading && !remaining && !submittedAtDeadline.current) {
+      submittedAtDeadline.current = true;
+      void handleSubmit();
+    }
+  }, [mode, quiz, remaining, loading, result]);
+
   return (
     <ModalShell
       title={mode === 'diagnostic' ? '2-Minute Diagnostic Pre-Test' : 'Timed Subject Mock Exam'}
       subtitle={
         mode === 'diagnostic'
-          ? 'Skip topics you already know — your schedule repacks automatically.'
+          ? `Remaining: ${formatSecToPill(remaining)} · Correct answers can clear topics from your plan.`
           : `Elapsed: ${formatSecToPill(elapsed)} • Wrong answers link directly to video explanations.`
       }
       onClose={onClose}
@@ -87,7 +81,7 @@ export const ExamModal: React.FC<{
     >
       {loading && !quiz ? (
         <div className="flex h-40 items-center justify-center gap-2 text-xs text-[var(--fg-secondary)]">
-          <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
+          <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-text)]" />
           Preparing grounded exam questions...
         </div>
       ) : !quiz ? (
@@ -111,11 +105,21 @@ export const ExamModal: React.FC<{
             return (
               <div
                 key={q.id}
+                role="group"
+                aria-labelledby={`exam-question-${i}`}
                 className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2"
               >
-                <div className="text-xs font-semibold text-[var(--fg-primary)]">
+                <div id={`exam-question-${i}`} className="text-xs font-semibold text-[var(--fg-primary)]">
                   {i + 1}. {q.question || q.question_text}
                 </div>
+                {mode === 'diagnostic' && <p className="text-xs text-[var(--fg-secondary)]">{q.topic_name}</p>}
+                {q.question_type === 'short_answer' && (
+                  <textarea aria-label={`Written answer for question ${i + 1}`}
+                    value={writtenAnswers[q.id] || ''} disabled={isGraded}
+                    onChange={(event) => setWrittenAnswers((current) => ({ ...current, [q.id]: event.target.value }))}
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] p-2 text-sm"
+                    rows={3} />
+                )}
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {(q.options || []).map((opt, oi) => {
                     const chosen = answers[q.id] === oi;
@@ -125,6 +129,7 @@ export const ExamModal: React.FC<{
                       <button
                         key={oi}
                         type="button"
+                        aria-pressed={chosen}
                         disabled={!!result}
                         onClick={() => setAnswers((p) => ({ ...p, [q.id]: oi }))}
                         className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
@@ -150,7 +155,7 @@ export const ExamModal: React.FC<{
                       <button
                         type="button"
                         onClick={() => {
-                          onSeekTimestamp(ts);
+                          onSeekTimestamp(ts, q.lesson_id);
                           onClose();
                         }}
                         className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-2 py-0.5 font-semibold text-white"
@@ -169,7 +174,7 @@ export const ExamModal: React.FC<{
               <button
                 type="button"
                 onClick={handleSubmit}
-                disabled={loading || Object.keys(answers).length === 0}
+                disabled={loading || Object.keys(answers).length === 0 && !Object.values(writtenAnswers).some((answer) => answer.trim())}
                 className="rounded-lg bg-[var(--accent)] px-5 py-2 text-xs font-bold text-white"
               >
                 Submit Exam

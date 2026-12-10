@@ -7,6 +7,7 @@ and FSRS flashcards for Concept Clips.
 """
 
 import asyncio
+import json
 import logging
 import sqlite3
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from backend.database import get_db_context
-from backend.services.transcription import ingest_lesson_transcript
+from backend.services.transcription import CaptionRateLimited, ingest_lesson_transcript
 from backend.services.notes import get_or_generate_lesson_notes
 from backend.services.quiz_engine import create_and_store_quiz
 from backend.services.fsrs_engine import generate_concept_flashcards
@@ -81,6 +82,8 @@ async def generate_single_concept_bundle(
                     end_sec=end_sec,
                 )
                 db.commit()
+        except CaptionRateLimited:
+            raise
         except Exception as e:
             logger.warning(f"[StudyBundle] Transcript ingestion failed for {lesson_id}: {e}")
 
@@ -88,7 +91,9 @@ async def generate_single_concept_bundle(
     notes_res = None
     try:
         with _get_bundle_db(conn, db_path) as db:
-            notes_res = await get_or_generate_lesson_notes(db, course_id, lesson_id, force_regenerate=force_regenerate)
+            notes_res = await get_or_generate_lesson_notes(
+                db, course_id, lesson_id, force_regenerate=force_regenerate, fetch_missing_captions=False
+            )
             db.commit()
     except Exception as e:
         logger.warning(f"[StudyBundle] Notes generation failed for {lesson_id}: {e}")
@@ -177,6 +182,8 @@ async def process_remaining_concept_bundles(
     logger.info(f"[StudyBundle] Starting background processing of remaining concept clips for course {course_id}")
     try:
         with _get_bundle_db(db, db_path) as conn:
+            job = conn.execute("SELECT cursor_json FROM jobs WHERE id = ?", (job_id,)).fetchone() if job_id else None
+            checkpoint = json.loads(job[0] or "{}").get("last_clip") if job else None
             all_clips = conn.execute(
                 """
                 SELECT id, title, order_index
@@ -188,7 +195,8 @@ async def process_remaining_concept_bundles(
             ).fetchall()
 
         total = max(1, len(all_clips))
-        for idx, c in enumerate(all_clips, start=1):
+        start = next((i for i, clip in enumerate(all_clips, start=1) if clip[0] == checkpoint), 0)
+        for idx, c in enumerate(all_clips[start:], start=start + 1):
             cid, ctitle = c[0], c[1]
             # Short check for cancellation + existing bundle completeness
             with _get_bundle_db(db, db_path) as conn:
@@ -210,6 +218,23 @@ async def process_remaining_concept_bundles(
                     update_job_progress(conn, job_id, "running", pct, f"Preparing clip {idx}/{total}: {ctitle[:50]}")
 
             await generate_single_concept_bundle(db, course_id, cid, force_regenerate=False, db_path=db_path)
+            if job_id:
+                with _get_bundle_db(db, db_path) as conn:
+                    update_job_progress(
+                        conn, job_id, "running", pct, f"Prepared clip {idx}/{total}",
+                        cursor={"last_clip": cid},
+                    )
             await asyncio.sleep(0.1)
+        else:
+            from backend.services.topic_grouper import cluster_course_topics
+
+            with _get_bundle_db(db, db_path) as conn:
+                if conn.execute(
+                    "SELECT 1 FROM sources WHERE course_id = ? AND source_type = 'youtube_playlist' LIMIT 1;",
+                    (course_id,),
+                ).fetchone():
+                    cluster_course_topics(conn, course_id)
+    except CaptionRateLimited:
+        raise
     except Exception as e:
         logger.error(f"[StudyBundle] Background concept bundle processing error: {e}", exc_info=True)

@@ -8,7 +8,8 @@ pytestmark = pytest.mark.live
 
 import pytest
 import yt_dlp
-from backend.services.youtube import discover_candidates, extract_metadata, split_video_into_lessons
+from backend.services.youtube import discover_candidates, extract_metadata
+from backend.services.concept_partitioner import partition_video_deterministic
 
 # User test anchors
 TOC_PLAYLIST_URL = "https://youtube.com/playlist?list=PLBlnK6fEyqRgp46KUv4ZY69yXmpwKOIev"
@@ -52,10 +53,12 @@ def test_live_user_large_video():
     chapters = meta.get("chapters", [])
     assert len(chapters) >= 5, f"Expected 5+ chapters in marathon lecture, found {len(chapters)}"
 
-    lessons = split_video_into_lessons(meta)
-    assert len(lessons) == len(chapters), f"Expected 1 chapter = 1 lesson ({len(chapters)}), got {len(lessons)}"
-    assert lessons[0]["video_id"] is not None
-    assert lessons[0]["raw_duration_sec"] > 0
+    lessons = partition_video_deterministic(meta)
+    assert lessons[0]["start_sec"] == 0
+    assert lessons[-1]["end_sec"] == int(duration)
+    assert all(lesson["video_id"] == meta["id"] for lesson in lessons)
+    assert all(0 < lesson["raw_duration_sec"] <= 1080 for lesson in lessons)
+    assert all(first["end_sec"] == second["start_sec"] for first, second in zip(lessons, lessons[1:]))
 
 def test_live_youtube_discovery():
     """Live smoke test discovering candidate videos without API key."""

@@ -32,7 +32,7 @@ class TestPhase0To2Fixes(unittest.TestCase):
 
         runner_mod.BACKUPS_DIR = self.backups_dir
         applied = apply_migrations(self.db_path)
-        self.assertEqual(applied, 14)
+        self.assertEqual(applied, 15)
         reapplied = apply_migrations(self.db_path)
         self.assertEqual(reapplied, 0)
 
@@ -47,6 +47,8 @@ class TestPhase0To2Fixes(unittest.TestCase):
         # Verify owner_id column exists on courses
         cols = {r[1] for r in conn.execute("PRAGMA table_info(courses)")}
         self.assertIn("owner_id", cols)
+        qa_cols = {r[1] for r in conn.execute("PRAGMA table_info(qa_threads)")}
+        self.assertIn("generation_mode", qa_cols)
 
         # Verify online WAL backup produces integrity_check = ok
         backup_out = self.backups_dir / "verified_online.db"

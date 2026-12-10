@@ -489,26 +489,31 @@
         ],
         "summary": "Import Source",
         "operationId": "import_source_api_courses__course_id__sources_import_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
+            "name": "course_id",
+            "in": "path",
             "required": true,
             "schema": {
-              "title": "Course Id",
-              "type": "string"
-            },
-            "name": "course_id",
-            "in": "path"
+              "type": "string",
+              "title": "Course Id"
+            }
           }
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SourceImportRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -516,10 +521,28 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SourceResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PendingSourceImport"
+                    }
+                  ],
+                  "title": "Response Import Source Api Courses  Course Id  Sources Import Post"
                 }
               }
             }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingSourceImport"
+                }
+              }
+            },
+            "description": "Accepted"
           },
           "422": {
             "description": "Validation Error",
@@ -531,12 +554,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/courses/{course_id}/sources/confirm": {
@@ -4554,6 +4572,15 @@
             },
             "name": "chapter_title",
             "in": "query"
+          },
+          {
+            "required": false,
+            "schema": {
+              "title": "Video Id",
+              "type": "string"
+            },
+            "name": "video_id",
+            "in": "query"
           }
         ],
         "responses": {
@@ -4707,6 +4734,58 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/courses/{course_id}/notes/overview": {
+      "get": {
+        "tags": [
+          "courses"
+        ],
+        "summary": "Get Course Notes Overview",
+        "description": "Return brief source excerpts in lesson order without generating or modifying notes.",
+        "operationId": "get_course_notes_overview_api_courses__course_id__notes_overview_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "course_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Course Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CourseNoteOverview"
+                  },
+                  "title": "Response Get Course Notes Overview Api Courses  Course Id  Notes Overview Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -4950,6 +5029,10 @@
           },
           "excerpt": {
             "title": "Excerpt",
+            "type": "string"
+          },
+          "lesson_id": {
+            "title": "Lesson Id",
             "type": "string"
           }
         }
@@ -5229,6 +5312,10 @@
           "chapter_title": {
             "title": "Chapter Title",
             "type": "string"
+          },
+          "video_id": {
+            "title": "Video Id",
+            "type": "string"
           }
         }
       },
@@ -5395,6 +5482,11 @@
           "review": {
             "title": "Review",
             "type": "integer"
+          },
+          "target_retention": {
+            "title": "Target Retention",
+            "type": "number",
+            "default": 0.9
           }
         }
       },
@@ -5495,6 +5587,11 @@
           "source_quote": {
             "title": "Source Quote",
             "type": "string"
+          },
+          "source_timestamp_sec": {
+            "title": "Source Timestamp Sec",
+            "type": "integer",
+            "nullable": true
           },
           "intervals": {
             "title": "Intervals",
@@ -5945,6 +6042,11 @@
             "title": "Answer Markdown",
             "type": "string"
           },
+          "generation_mode": {
+            "title": "Generation Mode",
+            "type": "string",
+            "default": "unknown"
+          },
           "citations": {
             "title": "Citations",
             "type": "array",
@@ -6059,6 +6161,10 @@
           },
           "replay_url": {
             "title": "Replay Url",
+            "type": "string"
+          },
+          "topic_name": {
+            "title": "Topic Name",
             "type": "string"
           }
         }
@@ -6483,7 +6589,65 @@
         }
       },
       "SourceResponse": {
-        "title": "SourceResponse",
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "course_id": {
+            "type": "string",
+            "title": "Course Id"
+          },
+          "source_type": {
+            "type": "string",
+            "title": "Source Type"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "external_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Id"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          },
+          "is_approved": {
+            "type": "boolean",
+            "title": "Is Approved"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "already_imported": {
+            "type": "boolean",
+            "title": "Already Imported",
+            "default": false
+          }
+        },
+        "type": "object",
         "required": [
           "id",
           "course_id",
@@ -6492,45 +6656,7 @@
           "is_approved",
           "created_at"
         ],
-        "type": "object",
-        "properties": {
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "course_id": {
-            "title": "Course Id",
-            "type": "string"
-          },
-          "source_type": {
-            "title": "Source Type",
-            "type": "string"
-          },
-          "title": {
-            "title": "Title",
-            "type": "string"
-          },
-          "url": {
-            "title": "Url",
-            "type": "string"
-          },
-          "external_id": {
-            "title": "External Id",
-            "type": "string"
-          },
-          "metadata": {
-            "title": "Metadata",
-            "type": "object"
-          },
-          "is_approved": {
-            "title": "Is Approved",
-            "type": "boolean"
-          },
-          "created_at": {
-            "title": "Created At",
-            "type": "string"
-          }
-        }
+        "title": "SourceResponse"
       },
       "SyllabusApplyRequest": {
         "title": "SyllabusApplyRequest",
@@ -7063,6 +7189,78 @@
             "type": "string"
           }
         }
+      },
+      "CourseNoteExcerpt": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "start_sec": {
+            "title": "Start Sec",
+            "type": "integer",
+            "nullable": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "CourseNoteExcerpt"
+      },
+      "CourseNoteOverview": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "chapter_title": {
+            "title": "Chapter Title",
+            "type": "string",
+            "nullable": true
+          },
+          "study_notes_markdown": {
+            "title": "Study Notes Markdown",
+            "type": "string",
+            "nullable": true
+          },
+          "excerpts": {
+            "items": {
+              "$ref": "#/components/schemas/CourseNoteExcerpt"
+            },
+            "type": "array",
+            "title": "Excerpts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "CourseNoteOverview"
+      },
+      "PendingSourceImport": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "queued",
+            "title": "Status",
+            "default": "queued"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id"
+        ],
+        "title": "PendingSourceImport"
       }
     },
     "securitySchemes": {

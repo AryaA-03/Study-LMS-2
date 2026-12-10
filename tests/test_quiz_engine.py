@@ -201,6 +201,7 @@ def test_create_quiz_with_llm_key_and_caching(populated_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_notes_llm_caching_and_db_conn(populated_db, monkeypatch):
+    import json
     import httpx
     from backend.services.notes import (
         generate_llm_structured_notes,
@@ -211,7 +212,12 @@ async def test_notes_llm_caching_and_db_conn(populated_db, monkeypatch):
     conn = populated_db
     monkeypatch.setenv("GEMINI_API_KEY", "mock_notes_key")
 
-    mock_notes_text = "# Mock Structured Notes\n\n### [01:00] Core Concept\n- Grounded explanation. `[01:00]`"
+    quote = "A Deterministic Finite Automaton consists of a 5-tuple"
+    display = "# Mock Structured Notes\n\n### Core Concept\n- A DFA has five components."
+    mock_notes_text = json.dumps({
+        "markdown": display + " {{1}}",
+        "evidence": [{"ref": 1, "passage": 1, "quote": quote}],
+    })
     call_count = 0
 
     class MockNotesResponse:
@@ -247,7 +253,7 @@ async def test_notes_llm_caching_and_db_conn(populated_db, monkeypatch):
         chunks=chunks,
         db_conn=conn,
     )
-    assert res1 == mock_notes_text
+    assert res1 == display + " [01:00]"
     assert call_count == 1
 
     # 2. Second call with same prompt hits llm_cache
@@ -256,7 +262,7 @@ async def test_notes_llm_caching_and_db_conn(populated_db, monkeypatch):
         chunks=chunks,
         db_conn=conn,
     )
-    assert res2 == mock_notes_text
+    assert res2 == res1
     assert call_count == 1  # No second HTTP call
 
     # 3. get_or_generate_lesson_notes passes db_conn
@@ -409,3 +415,19 @@ def test_quiz_drop_triggers_auto_replan_with_snapshot(populated_db):
 
 
 
+
+
+def test_source_quiz_keeps_hindi_words_intact():
+    from backend.services.quiz_engine import generate_no_key_questions
+
+    content = "डेटाबेस में जानकारी व्यवस्थित रखी जाती है ताकि उपयोगकर्ता सही डेटा खोज सकें।"
+    result = generate_no_key_questions([{
+        "id": "source-203", "lesson_id": "basics", "start_sec": 203, "content": content,
+    }], question_count=1)
+    assert len(result) == 1
+    question = result[0]
+    answer = question["options"][question["correct_index"]]
+    assert answer in content.rstrip("।").split()
+    assert "“" + content.replace(answer, "____", 1) + "”" in question["question"]
+    assert question["quote"] == content
+    assert question["chunk_id"] == "source-203" and question["timestamp_sec"] == 203

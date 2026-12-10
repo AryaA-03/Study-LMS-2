@@ -2,12 +2,13 @@
 
 import logging
 from typing import Dict, Any, List
-from backend.deps import get_current_user, require_lesson_owner
+from backend.deps import CurrentUser, get_current_user, require_lesson_owner
 from fastapi import APIRouter, Depends, HTTPException
 import sqlite3
 
 from backend.database import get_db
-from backend.services.transcription import ingest_lesson_transcript
+from backend.infra.job_queue import enqueue_job
+from backend.services.transcription import CaptionRateLimited, ingest_video_lesson
 
 logger = logging.getLogger("learn_lms.api.transcripts")
 router = APIRouter(prefix="/api/lessons", tags=["transcripts"], dependencies=[Depends(get_current_user)])
@@ -16,48 +17,39 @@ router = APIRouter(prefix="/api/lessons", tags=["transcripts"], dependencies=[De
 @router.post("/{lesson_id}/transcribe", dependencies=[Depends(require_lesson_owner)])
 async def transcribe_lesson(
     lesson_id: str,
-    db: sqlite3.Connection = Depends(get_db)
+    db: sqlite3.Connection = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Ingests captions or runs lazy Whisper fallback for a single lesson."""
-    cur = db.cursor()
-    cur.execute(
-        """
-        SELECT l.id, l.course_id, l.source_id, l.video_id, l.start_sec, l.end_sec, s.url
-        FROM lessons l
-        LEFT JOIN sources s ON l.source_id = s.id
-        WHERE l.id = ?;
-        """,
-        (lesson_id,)
-    )
-    row = cur.fetchone()
+    """Ingest captions, or queue this lesson if YouTube asked us to wait."""
+    row = db.execute("SELECT course_id FROM lessons WHERE id = ?", (lesson_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Lesson not found")
-
-    course_id = row[1]
-    source_id = row[2] or ""
-    video_id = str(row[3] or "").strip()
-    start_sec = int(row[4] or 0)
-    end_sec = row[5]
-    video_url = row[6] or video_id
-
-    # If video_url is a playlist or not single video, fallback to video_id
-    target_video = video_id if video_id else video_url
-
-    success, transcript_type, chunk_count = await ingest_lesson_transcript(
-        db,
-        course_id=course_id,
-        source_id=source_id,
-        lesson_id=lesson_id,
-        video_id_or_url=target_video,
-        start_sec=start_sec,
-        end_sec=end_sec
-    )
-
+    course_id = row["course_id"]
+    try:
+        success, transcript_type, chunk_count = await ingest_video_lesson(db, lesson_id, course_id)
+    except CaptionRateLimited as exc:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute(
+            """
+            SELECT id FROM jobs
+            WHERE owner_id = ? AND course_id = ? AND job_type = 'caption_lesson'
+              AND status IN ('queued', 'running') AND json_extract(payload_json, '$.lesson_id') = ?
+            """,
+            (user.id, course_id, lesson_id),
+        ).fetchone()
+        if existing:
+            db.commit()
+        else:
+            enqueue_job(db, "caption_lesson", course_id, {"lesson_id": lesson_id}, user.id, retry_at=exc.retry_at)
+        return {
+            "success": False, "lesson_id": lesson_id, "transcript_type": "none",
+            "chunk_count": 0, "retry_at": exc.retry_at,
+        }
     return {
         "success": success,
         "lesson_id": lesson_id,
         "transcript_type": transcript_type,
-        "chunk_count": chunk_count
+        "chunk_count": chunk_count,
     }
 
 

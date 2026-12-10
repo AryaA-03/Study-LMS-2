@@ -4,6 +4,7 @@ uvicorn[standard]>=0.30.0 # High-performance ASGI server for local execution
 pydantic>=2.12.0          # Request/response validation and strict JSON schema generation
 jinja2>=3.1.4             # Template engine for HTML shell rendering
 python-multipart>=0.0.12  # Multipart form parsing for PDF and local media uploads
+cryptography>=43.0.0,<51.0.0  # Encrypted hosted API keys
 
 # Media & Transcription
 yt-dlp>=2025.01.15        # YouTube metadata, search, and caption extraction without API quota

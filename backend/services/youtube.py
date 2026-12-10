@@ -154,12 +154,27 @@ def discover_candidates(
 
 def extract_metadata(url: str, cookies_browser: Optional[str] = None) -> Dict[str, Any]:
     """Extracts metadata for a single video or playlist."""
-    opts = get_base_ydl_opts(cookies_browser)
-    opts["extract_flat"] = "in_playlist"
+    from backend.services.transcription import (
+        CaptionRateLimited,
+        _check_ytdlp_rate_limit,
+        remember_youtube_cooldown,
+        require_youtube_cooldown_expired,
+    )
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        return info or {}
+    opts = get_base_ydl_opts(cookies_browser)
+    opts.update(ignoreerrors=False, retries=0, extractor_retries=0, sleep_interval_requests=5)
+    require_youtube_cooldown_expired()
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False) or {}
+    except Exception as exc:
+        try:
+            _check_ytdlp_rate_limit(exc)
+        except CaptionRateLimited as limited:
+            remember_youtube_cooldown(limited.retry_at)
+            raise
+        raise
+
 
 def format_duration(seconds: Optional[int]) -> str:
     """Formats seconds into HH:MM:SS or MM:SS."""
@@ -201,7 +216,7 @@ def merge_short_chapters(
     if len(raw_list) <= 1:
         return raw_list
 
-    merged = []
+    merged: List[Dict[str, Any]] = []
     i = 0
     while i < len(raw_list):
         curr = dict(raw_list[i])
@@ -317,7 +332,7 @@ Return PURE JSON in this schema:
                         model_name = settings.GEMINI_MODEL
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
                         _gemini_headers = {"x-goog-api-key": settings.GEMINI_API_KEY}
-                        payload = {
+                        payload: Dict[str, Any] = {
                             "contents": [{"parts": [{"text": prompt}]}],
                             "systemInstruction": {"parts": [{"text": system_instruction}]},
                             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}
@@ -377,7 +392,7 @@ Return PURE JSON in this schema:
             return None
 
         # Deterministic math guardrails: normalize boundaries
-        normalized_lessons = []
+        normalized_lessons: List[Dict[str, Any]] = []
         last_end = 0
         for i, item in enumerate(raw_lessons):
             title = str(item.get("title") or f"Concept {i+1}").strip()

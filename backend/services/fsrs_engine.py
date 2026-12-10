@@ -91,7 +91,7 @@ def card_to_fsrs(card_row: Dict[str, Any]) -> fsrs.Card:
     card.difficulty = card_row.get("difficulty")
     if card_row.get("due_date"):
         try:
-            due_dt = datetime.datetime.datetime.fromisoformat(card_row["due_date"])
+            due_dt = datetime.datetime.fromisoformat(card_row["due_date"])
             if due_dt.tzinfo is None:
                 due_dt = due_dt.replace(tzinfo=timezone.utc)
             card.due = due_dt
@@ -169,7 +169,7 @@ def create_flashcard(
 
 
 
-def _safe_elapsed_days(last_review, review_time: datetime) -> int:
+def _safe_elapsed_days(last_review, review_time: datetime.datetime) -> int:
     if not last_review:
         return 0
     try:
@@ -290,12 +290,13 @@ def get_due_flashcards(
 
     cur = conn.cursor()
     query = """
-        SELECT * FROM flashcards
-        WHERE course_id = ? AND (due_date <= ? OR reps = 0)
+        SELECT f.*, c.start_sec AS source_timestamp_sec FROM flashcards f
+        LEFT JOIN chunks c ON c.id = f.chunk_id AND c.course_id = f.course_id AND c.lesson_id = f.lesson_id
+        WHERE f.course_id = ? AND (f.due_date <= ? OR f.reps = 0)
     """
     params: List[Any] = [course_id, as_of.isoformat()]
     if lesson_id:
-        query += " AND lesson_id = ?"
+        query += " AND f.lesson_id = ?"
         params.append(lesson_id)
     query += " ORDER BY due_date ASC LIMIT ?"
     params.append(limit)
@@ -326,6 +327,7 @@ def get_due_flashcards(
             "difficulty": row_dict.get("difficulty", 0.0),
             "reps": row_dict.get("reps", 0),
             "source_quote": row_dict.get("source_quote"),
+            "source_timestamp_sec": row_dict.get("source_timestamp_sec"),
             "intervals": intervals,
         })
     return results
@@ -373,24 +375,20 @@ def generate_concept_flashcards(
     FSRS spaced-repetition queue.
     """
     cur = conn.cursor()
-    # Check if flashcards already exist for this lesson/clip
-    cur.execute("SELECT COUNT(*) FROM flashcards WHERE lesson_id = ?;", (lesson_id,))
-    existing_count = cur.fetchone()[0]
-    if existing_count >= 4:
-        cur.execute("SELECT * FROM flashcards WHERE lesson_id = ? ORDER BY created_at ASC;", (lesson_id,))
-        rows = cur.fetchall()
-        col_names = [d[0] for d in cur.description]
+    cur.execute(
+        "SELECT * FROM flashcards WHERE course_id = ? AND lesson_id = ? ORDER BY created_at ASC;",
+        (course_id, lesson_id),
+    )
+    col_names = [d[0] for d in cur.description]
+    existing = [dict(zip(col_names, row)) for row in cur.fetchall()]
+    if len(existing) >= 4:
         scheduler = get_fsrs_scheduler()
         now_utc = datetime.datetime.now(timezone.utc)
-        results = []
-        for r in rows:
-            cd = dict(zip(col_names, r))
-            fc = card_to_fsrs(cd)
-            intervals = preview_intervals(fc, scheduler, now_utc)
-            cd["intervals"] = intervals
-            cd["state_name"] = fc.state.name
-            results.append(cd)
-        return results
+        for card in existing:
+            fsrs_card = card_to_fsrs(card)
+            card["intervals"] = preview_intervals(fsrs_card, scheduler, now_utc)
+            card["state_name"] = fsrs_card.state.name
+        return existing
 
     # Fetch lesson title and chunks
     cur.execute("SELECT title FROM lessons WHERE id = ?;", (lesson_id,))
@@ -464,17 +462,15 @@ def generate_concept_flashcards(
             if len(cards_to_create) >= count:
                 break
 
-    # Fallback if no chunks
-    if not cards_to_create:
-        cards_to_create.append({
-            "front": f"What is the primary topic of '{lesson_title}'?",
-            "back": f"Foundational concepts, mechanics, and properties of {lesson_title}.",
-            "chunk_id": None,
-            "source_quote": "[00:00] Overview",
-        })
-
-    created_cards = []
-    for item in cards_to_create[:count]:
+    cards = existing.copy()
+    saved_quotes = {(card["chunk_id"], card["source_quote"]) for card in existing}
+    for item in cards_to_create:
+        if len(cards) >= count:
+            break
+        evidence = item["chunk_id"], item["source_quote"]
+        if evidence in saved_quotes:
+            continue
+        saved_quotes.add(evidence)
         card = create_flashcard(
             conn=conn,
             course_id=course_id,
@@ -484,6 +480,6 @@ def generate_concept_flashcards(
             back=item["back"],
             source_quote=item["source_quote"],
         )
-        created_cards.append(card)
+        cards.append(card)
 
-    return created_cards
+    return cards

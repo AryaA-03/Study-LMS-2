@@ -19,7 +19,6 @@ dependencies = [
     "httpx>=0.28.0,<1.0.0",
     "trafilatura>=2.0.0,<3.0.0",
     "pypdf>=5.1.0,<7.0.0",
-    "cryptography>=43.0.0,<55.0.0",
 ]
 
 [project.optional-dependencies]
@@ -46,3 +45,6 @@ ignore = ["E501", "S101", "S603", "S607"]
 python_version = "3.11"
 ignore_missing_imports = true
 warn_unused_ignores = true
+
+[tool.setuptools.package-data]
+"backend.infra" = ["*.swift"]

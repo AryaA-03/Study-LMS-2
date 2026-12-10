@@ -140,3 +140,12 @@ def test_syllabus_matching_and_apply_flow():
         assert syl_data["syllabus_metadata"]["matched_count"] == 6
 
         app.dependency_overrides.pop(get_db, None)
+
+
+def test_syllabus_preserves_hyphenated_and_numbered_terms():
+    from backend.services.syllabus_matcher import parse_syllabus_topics
+
+    topics = parse_syllabus_topics("Unit 1: Context-Free Grammars; 3NF - Boyce-Codd Normal Form")
+    assert [topic["topic"] for topic in topics] == [
+        "Context-Free Grammars", "3NF", "Boyce-Codd Normal Form"
+    ]

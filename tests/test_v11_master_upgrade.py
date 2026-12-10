@@ -1,5 +1,6 @@
 """Comprehensive v11 Master Upgrade verification tests covering Phases 1 through 5."""
 
+import re
 import base64
 import hashlib
 import hmac
@@ -126,11 +127,16 @@ def test_phase1_and_5_tenant_isolation_all_routers_and_secrets_vault(tmp_path, m
         )
         assert mt.status_code == 200
         lid = mt.json()["lesson_id"]
+        overview = client.get(f"/api/courses/{cid}/notes/overview", headers=hdr_a)
+        assert overview.status_code == 200
+        assert [item["id"] for item in overview.json()] == [lid]
+        assert overview.json()[0]["excerpts"][0]["text"].startswith("Paging divides memory")
 
         # Bob is denied (404) across ALL routers
         for path in [
             f"/api/courses/{cid}",
             f"/api/courses/{cid}/lessons",
+            f"/api/courses/{cid}/notes/overview",
             f"/api/courses/{cid}/sources",
             f"/api/courses/{cid}/schedule",
             f"/api/courses/{cid}/quizzes",
@@ -145,6 +151,17 @@ def test_phase1_and_5_tenant_isolation_all_routers_and_secrets_vault(tmp_path, m
         ]:
             r = client.get(path, headers=hdr_b)
             assert r.status_code == 404, f"Expected 404 for Bob on {path}, got {r.status_code}"
+
+        # Ownership of a course does not authorize lesson IDs from another account.
+        bob_course = client.post(
+            "/api/courses", headers=hdr_b,
+            json={"title": "Bob's course", "goal_query": "Study", "target_date": "2026-12-25"},
+        ).json()["id"]
+        cross_course = client.post(
+            f"/api/courses/{bob_course}/qa", headers=hdr_b,
+            json={"query": "Summarize the lesson", "lesson_id": lid},
+        )
+        assert cross_course.status_code == 404
 
         # Unauthenticated request gets 401
         assert client.get(f"/api/courses/{cid}").status_code == 401
@@ -172,6 +189,18 @@ async def test_phase2_semantic_partitioner_and_overlap_safe_smart_prepare(tmp_pa
                 """,
                 (f"old_{i}", f"Complete DBMS — Part {i+1}", st, en, status, i),
             )
+        conn.execute("UPDATE lessons SET chapter_title = 'Database Design and Normalization' WHERE id = 'old_1'")
+        conn.execute("UPDATE lessons SET chapter_title = 'Module 3' WHERE id = 'old_2'")
+        conn.commit()
+
+        conn.execute(
+            "INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes) "
+            "VALUES ('keep-note', 'c1', 'old_0', 'Existing lesson notes', 'My revision note');"
+        )
+        conn.execute(
+            "INSERT INTO chunks (id, course_id, source_id, lesson_id, chunk_index, content, start_sec, end_sec) "
+            "VALUES ('keep-chunk', 'c1', 's1', 'old_0', 0, 'Entity relationship model', 0, 100);"
+        )
         conn.commit()
 
         # Verify deterministic title extractor produces domain terms (not greetings)
@@ -207,7 +236,12 @@ async def test_phase2_semantic_partitioner_and_overlap_safe_smart_prepare(tmp_pa
         assert len(rows) == 3
         assert rows[0]["title"] == "ER Diagrams & Key Constraints"
         assert rows[0]["chapter_title"] == "Unit 1: ER Modeling"
-        # Completion preserved by >= 60% time overlap!
+        assert rows[1]["chapter_title"] == "Database Design and Normalization"
+        assert rows[2]["chapter_title"] == "Unit 3: Indexing"
+        assert len({row["chapter_title"] for row in rows}) == 3
+        # Stable lesson and evidence identities retain all attached work.
+        assert conn.execute("SELECT lesson_id FROM notes WHERE id = 'keep-note';").fetchone()[0] == "old_0"
+        assert conn.execute("SELECT lesson_id FROM chunks WHERE id = 'keep-chunk';").fetchone()[0] == "old_0"
         assert rows[0]["status"] == "completed"
         assert rows[1]["status"] == "not_started"
     finally:
@@ -226,7 +260,7 @@ async def test_phase3_notes_zero_boilerplate_cache_bypass_and_auto_upgrade(tmp_p
             "INSERT INTO lessons (id, course_id, title, start_sec, end_sec, raw_duration_sec, order_index) VALUES ('l1', 'c1', 'Complete DBMS [00:00 - 12:00]', 0, 720, 720, 0);"
         )
         conn.execute(
-            "INSERT INTO chunks (id, course_id, lesson_id, chunk_index, token_count, start_sec, end_sec, content) VALUES ('chk_abc123', 'c1', 'l1', 0, 30, 30, 180, 'ACID stands for Atomicity, Consistency, Isolation, and Durability in database transactions.');"
+            "INSERT INTO chunks (id, course_id, lesson_id, chunk_index, token_count, start_sec, end_sec, content) VALUES ('chk_abc123', 'c1', 'l1', 0, 30, 30, 180, 'ACID stands for Atomicity, Consistency, Isolation, and Durability in database transactions. Atomicity ensures all-or-nothing execution.');"
         )
         conn.commit()
 
@@ -243,9 +277,12 @@ async def test_phase3_notes_zero_boilerplate_cache_bypass_and_auto_upgrade(tmp_p
 
         # 2. Now configure an API key -> opening the lesson auto-upgrades 'deterministic' -> 'llm' AND promotes placeholder title!
         monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-        llm_md_1 = "# ACID Properties & Transaction Isolation\n\n> [!IMPORTANT] Core exam concept [00:30].\n\n## Core Intuition\nAtomicity ensures all-or-nothing execution [00:30]."
-        llm_md_2 = "# ACID Properties & Transaction Isolation\n\n> [!IMPORTANT] Regenerated fresh version [00:30].\n\n## Core Intuition\nFresh regenerated content [00:30]."
-        mock_gen = AsyncMock(side_effect=[(llm_md_1, "gemini:mock"), (llm_md_2, "gemini:mock")])
+        evidence = [{"ref": 1, "passage": 1, "quote": "Atomicity ensures all-or-nothing execution."}]
+        llm_md_1 = "# ACID Properties & Transaction Isolation\n\n## Core Intuition\nAtomicity ensures all-or-nothing execution. {{1}}"
+        llm_md_2 = "# ACID Properties & Transaction Isolation\n\n## Regenerated fresh version\nTransactions are all-or-nothing under atomicity. {{1}}"
+        mock_gen = AsyncMock(side_effect=[
+            (json.dumps({"markdown": md, "evidence": evidence}), "gemini:mock") for md in (llm_md_1, llm_md_2)
+        ])
         with patch("backend.infra.llm_gateway.LLMGateway.generate_text", new=mock_gen):
             up_res = await get_or_generate_lesson_notes(conn, "c1", "l1", force_regenerate=False)
             assert up_res["generation_mode"] == "llm"
@@ -286,17 +323,168 @@ async def test_phase3_two_pass_cram_sheet_covers_all_modules_on_25_lessons(tmp_p
         async def _fake_gen(prompt, **kwargs):
             seen_prompts.append(prompt)
             if "Output a dense Markdown Fact Block" in prompt:
-                return ("- Compressed module facts with formulas and [00:00].", "gemini:mock")
+                rows = re.findall(r"(?m)^- \[([a-f0-9]{12})\] (.*)$", prompt)
+                return ("\n".join(f"- [{ref}] {quote.split(' Detail ', 1)[0].strip()}" for ref, quote in rows), "gemini:mock")
             # Pass 2: verify ALL 5 units are present in the Pass-2 reduce prompt!
             assert "MODULE: Unit 1" in prompt
             assert "MODULE: Unit 5" in prompt
-            return ("# Operating Systems — Master Cram Sheet\n\n## 1. High-Yield Exam Weightage Matrix\nCovers Unit 1 through Unit 5 completely [00:00].\n" + ("x" * 120), "gemini:mock")
+            return ("\n".join(re.findall(r"(?m)^\[F\d+\]", prompt)), "gemini:mock")
 
         with patch("backend.infra.llm_gateway.LLMGateway.generate_text", new=AsyncMock(side_effect=_fake_gen)):
             md = await generate_cram_sheet_with_llm(conn, "c1", force_refresh=True)
             assert md is not None
-            assert "Unit 5" in md
+            assert all(f"Key fact for Unit {(i // 5) + 1} topic {i}" in md for i in range(25))
             # 5 Pass-1 module compressions + 1 Pass-2 master synthesis = 6 calls
             assert len(seen_prompts) == 6
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cram_sheet_large_module_supplies_every_lesson(tmp_path, monkeypatch):
+    """A large module maps all of its notes, including the final section of a long lesson."""
+    path = tmp_path / "large_module.db"
+    apply_migrations(path)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    conn = init_connection(path)
+    try:
+        conn.execute(
+            "INSERT INTO courses (id, title, goal_query, target_date) VALUES ('c', 'Algorithms', 'Review', '2027-06-01');"
+        )
+        for i in range(12):
+            lid = f"lesson-{i}"
+            conn.execute(
+                "INSERT INTO lessons (id, course_id, title, chapter_title, raw_duration_sec, order_index) "
+                "VALUES (?, 'c', ?, 'Graph Algorithms', 600, ?);",
+                (lid, f"Graph topic {i}", i),
+            )
+            conn.execute(
+                "INSERT INTO notes (id, course_id, lesson_id, content_markdown) VALUES (?, 'c', ?, ?);",
+                (f"note-{i}", lid, "Detail from the source. " * 150 + f"Final section of lesson {i}."),
+            )
+        conn.commit()
+        map_prompts = []
+
+        async def fake_generation(prompt, **kwargs):
+            if "Output a dense Markdown Fact Block" in prompt:
+                map_prompts.append(prompt)
+                rows = re.findall(r"(?m)^- \[([a-f0-9]{12})\] (.*)$", prompt)
+                return "\n".join(f"- [{ref}] {quote[-30:]}" for ref, quote in rows if len(quote) >= 30), "mock"
+            return "\n".join(re.findall(r"(?m)^\[F\d+\]", prompt)), "mock"
+
+        with patch("backend.infra.llm_gateway.LLMGateway.generate_text", new=AsyncMock(side_effect=fake_generation)):
+            assert await generate_cram_sheet_with_llm(conn, "c")
+        assert len(map_prompts) > 1
+        evidence = "\n".join(map_prompts)
+        assert all(f"Final section of lesson {i}." in evidence for i in range(12))
+    finally:
+        conn.close()
+
+
+def test_playlist_transcript_groups_intro_construction_and_example(tmp_path):
+    from backend.services.topic_grouper import cluster_course_topics
+
+    path = tmp_path / "playlist-evidence.db"
+    apply_migrations(path)
+    conn = init_connection(path)
+    try:
+        conn.execute("INSERT INTO courses (id,title,goal_query,target_date) VALUES ('dfa','Automata','Review','2027-06-01')")
+        conn.execute("INSERT INTO sources (id,course_id,title,source_type,is_approved) VALUES ('source','dfa','Course','youtube_playlist',1)")
+        lessons = [
+            ("intro", "Deterministic finite automata"),
+            ("build", "Building a machine"),
+            ("trace", "Trace a string"),
+            ("grammar", "Context-free grammar"),
+        ]
+        for index, (lesson_id, title) in enumerate(lessons):
+            conn.execute(
+                "INSERT INTO lessons (id,course_id,source_id,title,start_sec,end_sec,raw_duration_sec,order_index) "
+                "VALUES (?,'dfa','source',?,0,480,480,?)", (lesson_id, title, index),
+            )
+        assert cluster_course_topics(conn, "dfa")["topics_created"] == 4
+        for index, (lesson_id, _) in enumerate(lessons):
+            text = (
+                "A deterministic finite automata DFA machine has an alphabet, state and transition." if index < 3
+                else "Context free grammar production rules derive a sentence from nonterminal symbols."
+            )
+            conn.execute(
+                "INSERT INTO chunks (id,course_id,lesson_id,chunk_index,content,start_sec,end_sec) "
+                "VALUES (?,'dfa',?,0,?,30,60)", (f"segment-{index}", lesson_id, text),
+            )
+        assert cluster_course_topics(conn, "dfa")["topics_created"] == 2
+        rows = conn.execute("SELECT id,chapter_title,start_sec,end_sec FROM lessons ORDER BY order_index").fetchall()
+        assert [tuple(row) for row in rows] == [
+            (lesson_id, "Deterministic finite automata" if index < 3 else title, 0, 480)
+            for index, (lesson_id, title) in enumerate(lessons)
+        ]
+        assert conn.execute("SELECT COUNT(*) FROM chunks_fts WHERE course_id='dfa'").fetchone()[0] == 4
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_fresh_marathon_uses_subtitle_boundaries_and_preserves_ids(tmp_path):
+    path = tmp_path / "fresh-marathon.db"
+    apply_migrations(path)
+    conn = init_connection(path)
+    try:
+        conn.execute("INSERT INTO courses (id,title,goal_query,target_date) VALUES ('marathon','Automata','Review','2027-06-01')")
+        conn.execute("INSERT INTO sources (id,course_id,title,source_type,is_approved) VALUES ('lecture','marathon','Automata','youtube_video',1)")
+        for i, (start, end) in enumerate(((0, 780), (780, 1560), (1560, 2340))):
+            conn.execute(
+                "INSERT INTO lessons (id,course_id,source_id,title,video_id,start_sec,end_sec,raw_duration_sec,order_index) "
+                "VALUES (?,'marathon','lecture',?,'synthetic01',?,?,780,?)",
+                (f"clip-{i}", f"Automata — Part {i + 1}", start, end, i),
+            )
+        boundaries = ((0, 660), (660, 1430), (1430, 2340))
+        titles = ("DFA Introduction", "DFA Construction", "DFA Worked Example")
+        captions = [dict(start_sec=start, end_sec=end, content=title) for (start, end), title in zip(boundaries, titles)]
+        semantic = [
+            dict(start_sec=start, end_sec=end, title=title, chapter_title="DFA", partition_mode="semantic")
+            for (start, end), title in zip(boundaries, titles)
+        ]
+        conn.commit()
+        with patch("backend.services.smart_prepare.fetch_youtube_captions", new=AsyncMock(return_value=captions)), \
+             patch("backend.services.smart_prepare.partition_video_async", new=AsyncMock(return_value=semantic)):
+            await smart_prepare_course(conn, "marathon")
+        rows = conn.execute("SELECT id,title,chapter_title,start_sec,end_sec FROM lessons ORDER BY order_index").fetchall()
+        assert [tuple(row) for row in rows] == [
+            (f"clip-{i}", title, "DFA", start, end)
+            for i, ((start, end), title) in enumerate(zip(boundaries, titles))
+        ]
+        evidence = conn.execute("SELECT lesson_id,start_sec,end_sec FROM chunks ORDER BY start_sec").fetchall()
+        assert [tuple(row) for row in evidence] == [
+            (f"clip-{i}", start, end) for i, (start, end) in enumerate(boundaries)
+        ]
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promoted_title_stays_grouped_with_sibling_clip(tmp_path):
+    path = tmp_path / "marathon-chapter.db"
+    apply_migrations(path)
+    conn = init_connection(path)
+    try:
+        conn.execute("INSERT INTO courses (id,title,goal_query,target_date) VALUES ('c','Databases','Review','2027-01-01')")
+        conn.execute("INSERT INTO sources (id,course_id,title,source_type) VALUES ('v','c','Database lecture','youtube_video')")
+        chapter = "(Chapter-1: Basics)- Data, Schemas"
+        for i, title in enumerate(("Data and information", "Database lecture — Part 2")):
+            conn.execute(
+                "INSERT INTO lessons (id,course_id,source_id,title,video_id,start_sec,end_sec,raw_duration_sec,chapter_title) "
+                "VALUES (?,'c','v',?,'abcdefghijk',?,?,60,?)",
+                (str(i), title, i * 60, (i + 1) * 60, chapter),
+            )
+        conn.commit()
+        captions = [dict(start_sec=i * 60, end_sec=(i + 1) * 60, content=t) for i, t in enumerate(("Data", "Schemas"))]
+        clips = [dict(caption, title=caption["content"], partition_mode="deterministic") for caption in captions]
+        with patch("backend.services.smart_prepare.fetch_youtube_captions", new=AsyncMock(return_value=captions)), \
+             patch("backend.services.smart_prepare.partition_video_async", new=AsyncMock(return_value=clips)):
+            await smart_prepare_course(conn, "c")
+        found = conn.execute("SELECT title,chapter_title FROM lessons ORDER BY start_sec").fetchall()
+        assert [tuple(row) for row in found] == [
+            ("Data and information", "Chapter-1: Basics"),
+            ("Schemas", "Chapter-1: Basics"),
+        ]
     finally:
         conn.close()

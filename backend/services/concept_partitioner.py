@@ -1,5 +1,3 @@
-from backend.services.llm_cache import compute_prompt_hash, get_cached_response, set_cached_response
-import hashlib
 """Concept Clip Partitioner (Layer 1: Immutable Content).
 
 Partitions educational videos sequentially from 00:00 to video_end into
@@ -17,15 +15,18 @@ Guarantees:
 """
 
 import re
+from collections import Counter
 import json
 import uuid
 import logging
+import unicodedata
 from typing import List, Dict, Any, Optional, Tuple
 import httpx
 
 from backend.config import get_settings
 from backend.services.llm_cache import (
     compute_sha256,
+    compute_prompt_hash,
     get_cached_response,
     set_cached_response,
 )
@@ -91,7 +92,7 @@ def merge_tiny_chapters(
     if not clean_chapters:
         return []
 
-    merged = []
+    merged: List[Dict[str, Any]] = []
     i = 0
     while i < len(clean_chapters):
         curr = dict(clean_chapters[i])
@@ -191,8 +192,9 @@ def split_long_segment_deterministic(
             curr_end = seg_end
         else:
             ideal_target = int(curr_start + ideal_step)
-            min_boundary = curr_start + min_sec
-            max_boundary = min(seg_end - min_sec, curr_start + max_sec)
+            remaining = num_parts - part_idx
+            min_boundary = max(curr_start + min_sec, seg_end - remaining * max_sec)
+            max_boundary = min(seg_end - remaining * min_sec, curr_start + max_sec)
 
             if max_boundary > min_boundary:
                 curr_end = find_best_transcript_split_point(
@@ -204,7 +206,7 @@ def split_long_segment_deterministic(
                     max_boundary,
                 )
             else:
-                curr_end = min(seg_end, curr_start + target_sec)
+                curr_end = max(min_boundary, min(max_boundary, ideal_target))
 
         dur = curr_end - curr_start
         if dur > 0:
@@ -231,7 +233,14 @@ _FILLER_WORDS = {
     "while", "because", "into", "over", "also", "then", "than", "some", "more",
     "most", "such", "only", "make", "made", "take", "used", "using", "lets", "let",
     "part", "chapter", "section", "topic", "lesson", "course", "complete", "oneshot",
-    "shot", "hindi", "english", "semester", "exam", "full",
+    "shot", "hindi", "english", "semester", "exam", "full", "the", "and", "for", "are",
+    "can", "has", "but", "not", "you", "our", "out", "how", "why", "one", "two", "its",
+    "all", "any", "each", "get", "see", "now", "use", "put", "set", "say", "way", "first",
+    "next", "same", "different", "other", "well", "look", "does", "did", "was", "were",
+    "after", "before", "therefore", "something", "want", "need", "let's", "stands", "second", "sentence", "discussion", "pretty", "bad", "plus", "minus",
+    "gonna", "wanna", "got", "kinda", "yeah", "okay", "probably", "maybe", "guess", "makes", "sense",
+    "करके", "करने", "करना", "करता", "किया", "करेंगे", "अपना", "आपको", "इसमें", "इसके",
+    "होता", "होती", "क्योंकि", "अगर", "यानी", "वाला", "वाली", "अभी", "हमने", "हमारे",
 }
 
 
@@ -244,24 +253,45 @@ def extract_deterministic_topic_title(
     if not slice_chunks:
         return f"{fallback_title} — Part {part_index}"
     text = " ".join((c.get("content") or c.get("text") or "") for c in slice_chunks)
-    # Prefer multi-word capitalized phrases or technical acronyms/keywords
-    words = re.findall(r"[A-Za-z][A-Za-z0-9+/#-]{2,}", text)
-    freq: Dict[str, int] = {}
-    display_map: Dict[str, str] = {}
-    for w in words:
-        lw = w.lower()
-        if lw in _FILLER_WORDS or lw.isdigit() or len(lw) < 3:
-            continue
-        freq[lw] = freq.get(lw, 0) + (2 if any(ch.isupper() for ch in w) or "+" in w else 1)
-        if lw not in display_map or (w[0].isupper() and not display_map[lw][0].isupper()):
-            display_map[lw] = w
-    if not freq:
+    text = re.sub(r"\[[A-Z][A-Z ]+\]|\b[A-Z]{2,}(?: [A-Z]{2,}){0,3}:", " ", text)
+    spellings: Dict[str, str] = {}
+    terms: Counter[str] = Counter()
+    phrases: Counter[Tuple[str, ...]] = Counter()
+    for sentence in re.split(r"[.!?।;]", text):
+        # Word characters alone exclude vowel signs in scripts such as Devanagari.
+        normalized = "".join(
+            char if char.isalnum() or char in "+/#-" or unicodedata.category(char).startswith("M") else " "
+            for char in sentence
+        )
+        words = [word for word in normalized.split() if word[0].isalpha()]
+        run: List[str] = []
+        for word in words:
+            term = word.casefold()
+            if len(term) < 3 or term in _FILLER_WORDS:
+                run.clear()
+                continue
+            spellings.setdefault(term, word)
+            terms[term] += 1
+            run.append(term)
+            for size in (2, 3):
+                if len(run) >= size:
+                    phrases[tuple(run[-size:])] += 1
+    if not terms:
         return f"{fallback_title} — Part {part_index}"
-    top_terms = [display_map[k].title() if display_map[k].islower() else display_map[k]
-                 for k, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:4]]
-    if len(top_terms) >= 2:
-        return " & ".join([", ".join(top_terms[:-1]), top_terms[-1]]) if len(top_terms) > 2 else f"{top_terms[0]} & {top_terms[1]}"
-    return f"{top_terms[0]} Concepts"
+
+    def display(term: str) -> str:
+        word = spellings[term]
+        return word[0].upper() + word[1:]
+
+    repeated = [phrase for phrase, frequency in phrases.items() if frequency > 1]
+    if repeated:
+        best = max(repeated, key=lambda phrase: (
+            phrases[phrase] * (len(phrase) / max(terms[word] for word in phrase)) ** 0.5,
+            sum(terms[word] for word in phrase),
+        ))
+        return " ".join(display(word) for word in best)
+    top = [display(word) for word, _ in terms.most_common(2)]
+    return " & ".join(top)
 
 
 def _sample_window_uniformly(
@@ -283,15 +313,11 @@ def _sample_window_uniformly(
             buckets.setdefault(b_idx, []).append(txt)
 
     lines: List[str] = []
-    total_chars = 0
+    snippet_limit = min(260, max(1, max_chars // max(1, len(buckets)) - 28))
     for b_idx in sorted(buckets.keys()):
         ts = window_start + b_idx * bucket_sec
-        snippet = " ".join(buckets[b_idx])[:260]
-        line = f"[{format_timestamp_pill(ts)}] ({ts}s): {snippet}"
-        if total_chars + len(line) + 1 > max_chars:
-            break
-        lines.append(line)
-        total_chars += len(line) + 1
+        snippet = " ".join(buckets[b_idx])[:snippet_limit]
+        lines.append(f"[{format_timestamp_pill(ts)}] ({ts}s): {snippet}")
     return "\n".join(lines)
 
 
@@ -301,13 +327,15 @@ async def _call_llm_for_window_async(
     window_start: int,
     window_end: int,
     db_conn=None,
+    user_secrets: Optional[Dict[str, str]] = None,
+    cache_scope: str = "",
 ) -> Optional[List[Dict[str, Any]]]:
     """Async semantic boundary detection via unified LLMGateway with full-window uniform sampling."""
     from backend.config import get_settings
     from backend.infra.llm_gateway import get_llm_gateway
 
     settings = get_settings()
-    if not (settings.GEMINI_API_KEY or settings.GROQ_API_KEY or settings.OPENROUTER_API_KEY or settings.OLLAMA_BASE_URL):
+    if not (settings.GEMINI_API_KEY or settings.GROQ_API_KEY or settings.OPENROUTER_API_KEY or settings.OLLAMA_BASE_URL or user_secrets):
         return None
 
     transcript_text = _sample_window_uniformly(window_chunks, window_start, window_end)
@@ -319,7 +347,7 @@ async def _call_llm_for_window_async(
             settings.OPENROUTER_MODEL if settings.OPENROUTER_API_KEY else settings.OLLAMA_MODEL
         )
     )
-    prompt_sig = f"semantic_partition_v2|{active_model}|{video_title}|{window_start}|{window_end}|{hashlib.sha256(transcript_text.encode('utf-8')).hexdigest()[:16]}"
+    prompt_sig = f"semantic_partition_v3|{cache_scope}|{active_model}|{video_title}|{window_start}|{window_end}|{compute_sha256(transcript_text)}"
     prompt_hash = compute_prompt_hash(prompt_sig)
     if db_conn is not None:
         cached = get_cached_response(db_conn, prompt_hash)
@@ -336,6 +364,7 @@ async def _call_llm_for_window_async(
         "Split this lecture transcript window into sequential, self-contained 10-15 minute Concept Clips. "
         "CRITICAL: Give every clip a clean Module/Unit name (`module_title`, e.g., 'B+ Tree Indexing') "
         "AND a specific, scannable concept title (`title`, e.g., 'Insertion & Leaf-Node Splitting'). "
+        "Use the language of the source title when naming each topic. "
         "NEVER use generic titles like 'Part 1', '[00:00 - 15:00]', or copy the raw YouTube video title. "
         "Return ONLY valid JSON."
     )
@@ -370,6 +399,7 @@ Rules:
         json_mode=True,
         temperature=0.2,
         max_tokens=2048,
+        user_secrets=user_secrets,
     )
     if not raw_text:
         return None
@@ -397,6 +427,7 @@ async def partition_video_semantic_ai_async(
     transcript_data: List[Dict[str, Any]],
     window_duration_sec: int = 3000,
     db_conn=None,
+    user_secrets: Optional[Dict[str, str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Async sliding-window semantic partitioner powered by LLMGateway."""
     duration = int(video_meta.get("duration") or 0)
@@ -423,18 +454,32 @@ async def partition_video_semantic_ai_async(
             if int(c.get("start_sec", 0)) >= current_start - 30 and int(c.get("start_sec", 0)) <= window_end + 30
         ]
         llm_clips = await _call_llm_for_window_async(
-            title, window_chunks, current_start, window_end, db_conn=db_conn
+            title, window_chunks, current_start, window_end, db_conn=db_conn,
+            user_secrets=user_secrets, cache_scope=str(video_meta.get("source_id") or ""),
         )
-        if not llm_clips:
-            return None
+        # Keep coverage even if a model returns invalid JSON, omits a window, or times out.
+        try:
+            boundaries = [(int(item["start_sec"]), int(item["end_sec"])) for item in llm_clips or []]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            boundaries = []
+        covered = (
+            bool(boundaries)
+            and boundaries[0][0] == current_start and boundaries[-1][1] == window_end
+            and all(start < end <= window_end for start, end in boundaries)
+            and all(left[1] == right[0] for left, right in zip(boundaries, boundaries[1:]))
+        )
+        if not covered:
+            module = extract_deterministic_topic_title(window_chunks, title, 1)
+            llm_clips = split_long_segment_deterministic(title, current_start, window_end, window_chunks)
+            for item in llm_clips:
+                item["module_title"] = module if window_chunks and module != f"{title} — Part 1" else title
+            boundaries = [(item["start_sec"], item["end_sec"]) for item in llm_clips]
 
-        prev_end = current_start
-        for item in llm_clips:
-            c_start = max(prev_end, int(item.get("start_sec", prev_end)))
-            c_end = min(window_end, int(item.get("end_sec", window_end)))
-            if c_end <= c_start:
-                continue
-            c_title = str(item.get("title") or "").strip() or f"{title} Concept {order_idx + 1}"
+        for item, (c_start, c_end) in zip(llm_clips or [], boundaries):
+            local_chunks = [ch for ch in window_chunks if c_start <= int(ch.get("start_sec", 0)) < c_end]
+            c_title = str(item.get("title") or "").strip()
+            if not covered or not c_title or c_title.casefold() == title.casefold():
+                c_title = extract_deterministic_topic_title(local_chunks, title, order_idx + 1)
             mod_title = str(item.get("module_title") or item.get("chapter_title") or "").strip()
             if mod_title.lower() == c_title.lower():
                 mod_title = ""
@@ -455,14 +500,10 @@ async def partition_video_semantic_ai_async(
                 "priority": prio,
                 "clip_type": str(item.get("clip_type") or "concept"),
                 "objective": str(item.get("objective") or ""),
+                "partition_mode": "semantic" if covered else "deterministic",
                 "order_index": order_idx,
             })
-            prev_end = c_end
             order_idx += 1
-
-        if prev_end < window_end and all_clips:
-            all_clips[-1]["end_sec"] = window_end
-            all_clips[-1]["raw_duration_sec"] = max(60, window_end - all_clips[-1]["start_sec"])
         current_start = window_end
 
     return all_clips if all_clips else None
@@ -473,10 +514,13 @@ async def partition_video_async(
     transcript_data: Optional[List[Dict[str, Any]]] = None,
     mode: str = "auto",
     db_conn=None,
+    user_secrets: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Async primary entry point: uses LLMGateway semantic partitioning when transcript & key exist, else smart deterministic."""
     if transcript_data and mode in ("auto", "semantic"):
-        res = await partition_video_semantic_ai_async(video_meta, transcript_data, db_conn=db_conn)
+        res = await partition_video_semantic_ai_async(
+            video_meta, transcript_data, db_conn=db_conn, user_secrets=user_secrets
+        )
         if res:
             return res
     return partition_video_deterministic(video_meta, transcript_data=transcript_data)
@@ -552,7 +596,7 @@ def partition_video_deterministic(
                     min_sec=min_clip_sec,
                     max_sec=max_clip_sec,
                 )
-                clips.extend(sub_slices)
+                clips.extend({**part, "chapter_title": ch_title} for part in sub_slices)
             else:
                 clips.append({
                     "title": ch_title,
@@ -561,39 +605,18 @@ def partition_video_deterministic(
                     "raw_duration_sec": ch_dur,
                 })
     else:
-        # Chapter-less video: partition continuously across total_duration
-        curr_start = 0
-        while curr_start < total_duration:
-            ideal_target = curr_start + target_duration_sec
-            min_boundary = curr_start + min_clip_sec
-            max_boundary = curr_start + max_clip_sec
-
-            # If remaining piece after this cut would be < min_clip_sec, merge it into this clip
-            if (total_duration - ideal_target) < min_clip_sec or (total_duration - max_boundary) < 180:
-                curr_end = total_duration
-            else:
-                curr_end = find_best_transcript_split_point(
-                    transcript_data or [],
-                    curr_start,
-                    total_duration,
-                    ideal_target,
-                    min_boundary,
-                    min(total_duration, max_boundary),
-                )
-
-            dur = curr_end - curr_start
-            time_label = f"[{format_timestamp_pill(curr_start)} - {format_timestamp_pill(curr_end)}]"
-            clips.append({
-                "title": f"{video_title} {time_label}",
-                "start_sec": curr_start,
-                "end_sec": curr_end,
-                "raw_duration_sec": dur,
-            })
-            curr_start = curr_end
+        clips = split_long_segment_deterministic(
+            video_title, 0, total_duration, transcript_data, target_duration_sec, min_clip_sec, max_clip_sec
+        )
+        for clip in clips:
+            start_label = format_timestamp_pill(clip["start_sec"])
+            end_label = format_timestamp_pill(clip["end_sec"])
+            clip["title"] = f"{video_title} [{start_label} - {end_label}]"
 
     # Post-process: enforce strict continuity and format output
     final_clips: List[Dict[str, Any]] = []
     last_end = 0
+    title_counts: Counter[str] = Counter()
 
     for i, c in enumerate(clips):
         c_start = last_end
@@ -605,6 +628,13 @@ def partition_video_deterministic(
 
         dur = c_end - c_start
         title = c["title"].strip()
+        if transcript_data and not raw_chapters:
+            slice_chunks = [ch for ch in transcript_data if c_start <= int(ch.get("start_sec", 0)) < c_end]
+            if slice_chunks:
+                title = extract_deterministic_topic_title(slice_chunks, c.get("chapter_title") or video_title, i + 1)
+        title_counts[title.casefold()] += 1
+        if title_counts[title.casefold()] > 1:
+            title = f"{title} · {title_counts[title.casefold()]}"
         p_tag = detect_priority_tag(title)
 
         final_clips.append({
@@ -612,6 +642,7 @@ def partition_video_deterministic(
             "source_id": video_meta.get("source_id"),
             "order_index": i,
             "title": title,
+            "chapter_title": c.get("chapter_title") or "",
             "start_sec": c_start,
             "end_sec": c_end,
             "raw_duration_sec": dur,
@@ -707,7 +738,7 @@ RULES:
                         model_name = settings.GEMINI_MODEL
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
                         _gemini_headers = {"x-goog-api-key": settings.GEMINI_API_KEY}
-                        payload = {
+                        payload: Dict[str, Any] = {
                             "contents": [{"parts": [{"text": prompt}]}],
                             "systemInstruction": {"parts": [{"text": system_instruction}]},
                             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}

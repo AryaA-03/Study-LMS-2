@@ -76,6 +76,7 @@ export const CurriculumDrawerModal: React.FC<{
   return (
     <div className="no-print fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[2px]" onClick={onClose}>
       <div
+        role="dialog" aria-label="Curriculum Inspector" aria-modal="true"
         className="flex h-full w-full max-w-lg flex-col border-l border-[var(--border-strong)] bg-[var(--bg-card)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -86,7 +87,7 @@ export const CurriculumDrawerModal: React.FC<{
               {includedCount} of {lessons.length} lessons active in your schedule
             </p>
           </div>
-          <button type="button" onClick={onClose} className="rounded-lg p-1.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)]">
+          <button type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)]">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -106,7 +107,7 @@ export const CurriculumDrawerModal: React.FC<{
               type="button"
               onClick={handleIncludeAll}
               disabled={busy}
-              className="font-semibold text-[var(--accent)] hover:underline"
+              className="font-semibold text-[var(--accent-text)] hover:underline"
             >
               Select All
             </button>
@@ -139,7 +140,7 @@ export const CurriculumDrawerModal: React.FC<{
               className="flex cursor-pointer items-center gap-2.5 px-2.5 py-2 text-xs hover:bg-[var(--bg-hover)]/60"
             >
               {!l.is_excluded ? (
-                <CheckSquare className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                <CheckSquare className="h-4 w-4 shrink-0 text-[var(--accent-text)]" />
               ) : (
                 <Square className="h-4 w-4 shrink-0 text-[var(--fg-muted)]" />
               )}
@@ -195,7 +196,7 @@ export const EditLessonModal: React.FC<{
 
   return (
     <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]" onClick={onClose}>
-      <div
+      <div role="dialog" aria-label="Edit Lesson Details" aria-modal="true"
         className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 shadow-2xl space-y-3 text-xs"
         onClick={(e) => e.stopPropagation()}
       >
@@ -209,6 +210,7 @@ export const EditLessonModal: React.FC<{
         <div>
           <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Lesson Title</label>
           <input
+            aria-label="Lesson Title"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -217,6 +219,7 @@ export const EditLessonModal: React.FC<{
         <div>
           <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Topic Group (Chapter)</label>
           <input
+            aria-label="Topic Group (Chapter)"
             value={chapter}
             onChange={(e) => setChapter(e.target.value)}
             placeholder="e.g. Pushdown Automata (PDA)"
@@ -226,6 +229,7 @@ export const EditLessonModal: React.FC<{
         <div>
           <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Priority</label>
           <select
+            aria-label="Priority"
             value={priority}
             onChange={(e) => setPriority(e.target.value)}
             className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"

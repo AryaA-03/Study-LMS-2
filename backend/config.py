@@ -27,17 +27,22 @@ def load_env_vars() -> Dict[str, str]:
     return env_vars
 
 
-ENV_VARS: Dict[str, str] = load_env_vars()
+_SKIP_ENV_FILE = os.getenv("STUDY_LMS_SKIP_ENV_FILE") == "1"
+ENV_VARS: Dict[str, str] = {} if _SKIP_ENV_FILE else load_env_vars()
 
 # Ensure .venv/bin (or Scripts on Windows) is on PATH so local binaries are found
 _venv_bin_name = "Scripts" if os.name == "nt" else "bin"
 VENV_BIN = BASE_DIR / ".venv" / _venv_bin_name
-if VENV_BIN.exists() and str(VENV_BIN) not in os.environ.get("PATH", ""):
+if not _SKIP_ENV_FILE and VENV_BIN.exists() and str(VENV_BIN) not in os.environ.get("PATH", ""):
     os.environ["PATH"] = f"{VENV_BIN}{os.pathsep}{os.environ.get('PATH', '')}"
 
 # App configuration
 APP_ENV = os.getenv("APP_ENV", ENV_VARS.get("APP_ENV", "development"))
-AUTH_MODE = os.getenv("AUTH_MODE", ENV_VARS.get("AUTH_MODE", "local"))
+def get_auth_mode() -> str:
+    return os.getenv("AUTH_MODE", ENV_VARS.get("AUTH_MODE", "local")).strip().lower()
+
+
+AUTH_MODE = get_auth_mode()
 DATA_DIR_NAME = os.getenv("DATA_DIR", ENV_VARS.get("DATA_DIR", "data-dev"))
 DATA_DIR = Path(DATA_DIR_NAME) if Path(DATA_DIR_NAME).is_absolute() else (BASE_DIR / DATA_DIR_NAME)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -160,14 +165,20 @@ class Settings:
 
     @property
     def GEMINI_API_KEY(self) -> Optional[str]:
+        if get_auth_mode() != "local" or self.ACTIVE_LLM_PROVIDER == "apple":
+            return None
         return os.getenv("GEMINI_API_KEY") or ENV_VARS.get("GEMINI_API_KEY")
 
     @property
     def GROQ_API_KEY(self) -> Optional[str]:
+        if get_auth_mode() != "local" or self.ACTIVE_LLM_PROVIDER == "apple":
+            return None
         return os.getenv("GROQ_API_KEY") or ENV_VARS.get("GROQ_API_KEY")
 
     @property
     def OPENROUTER_API_KEY(self) -> Optional[str]:
+        if get_auth_mode() != "local" or self.ACTIVE_LLM_PROVIDER == "apple":
+            return None
         return os.getenv("OPENROUTER_API_KEY") or ENV_VARS.get("OPENROUTER_API_KEY")
 
     @property

@@ -97,11 +97,9 @@ export const NewCourseModal: React.FC<{
         cid = c.id;
       }
 
+      let waitingForYouTube = false;
       if (sourceUrl.trim()) {
-        const src = await api.importSource(cid, sourceUrl.trim(), true);
-        if (src?.id) {
-          await api.approveSources(cid, [src.id], []);
-        }
+        waitingForYouTube = 'job_id' in await api.importSource(cid, sourceUrl.trim(), true);
       } else if (candidates.length > 0) {
         const approve = Object.entries(selectedIds)
           .filter(([, v]) => v)
@@ -110,13 +108,18 @@ export const NewCourseModal: React.FC<{
           .map((c) => c.source_id)
           .filter((id) => id && !approve.includes(id));
         if (approve.length > 0) {
-          await api.approveSources(cid, approve, reject);
+          const approved = await api.approveSources(cid, approve, reject);
+          waitingForYouTube = approved.length < approve.length;
         }
       }
 
-      await api.clusterTopics(cid).catch(() => {});
-      await api.generateSchedule(cid).catch(() => {});
-      onToast('Course created & scheduled!');
+      if (waitingForYouTube) {
+        onToast('Course created. The YouTube import will resume automatically.');
+      } else {
+        await api.clusterTopics(cid).catch(() => {});
+        await api.generateSchedule(cid).catch(() => {});
+        onToast('Course created & scheduled!');
+      }
       onCreated(cid);
       onClose();
     } catch (e: any) {
@@ -157,6 +160,7 @@ export const NewCourseModal: React.FC<{
           <div>
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Course / Exam Title</label>
             <input
+              aria-label="Course / Exam Title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. Theory of Computation"
@@ -167,6 +171,7 @@ export const NewCourseModal: React.FC<{
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Target Exam Date</label>
             <input
               type="date"
+              aria-label="Target Exam Date"
               value={targetDate}
               onChange={(e) => setTargetDate(e.target.value)}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
@@ -182,6 +187,7 @@ export const NewCourseModal: React.FC<{
               min={15}
               max={480}
               step={15}
+              aria-label="Daily Study (min)"
               value={minutesPerDay}
               onChange={(e) => setMinutesPerDay(parseInt(e.target.value || '60', 10))}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -190,6 +196,7 @@ export const NewCourseModal: React.FC<{
           <div>
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Playback Speed</label>
             <select
+              aria-label="Playback Speed"
               value={speed}
               onChange={(e) => setSpeed(parseFloat(e.target.value))}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"
@@ -202,6 +209,7 @@ export const NewCourseModal: React.FC<{
           <div>
             <label className="mb-1 block font-semibold text-[var(--fg-secondary)]">Scheduling Mode</label>
             <select
+              aria-label="Scheduling Mode"
               value={strategy}
               onChange={(e) => setStrategy(e.target.value as 'paced' | 'fixed')}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[var(--fg-primary)]"

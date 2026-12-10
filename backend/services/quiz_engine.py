@@ -16,12 +16,14 @@ import re
 import logging
 import asyncio
 import concurrent.futures
+import unicodedata
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Iterator, List, Dict, Any, Optional, Tuple
 
 import httpx
 
 from backend.config import get_settings
+from backend.infra.text_utils import parse_llm_json
 from backend.services.fsrs_engine import create_flashcard
 from backend.services.llm_cache import (
     compute_sha256,
@@ -52,6 +54,7 @@ VIDEO_NOISE_PATTERN = re.compile(
     r"(\[music\]|\[applause\]|\[laughter\]|"
     r"\bwelcome\s+(to|back|everyone)\b|"
     r"\bhello\s+everyone\b|"
+    r"हेलो\s+एवरीवन|"
     r"\b(see\s+you|watching\s+and\s+see\s+you|thank\s+you\s+for\s+watching|thanks\s+for\s+watching)\b|"
     r"\b(subscribe|hit\s+the\s+bell|like\s+and\s+subscribe|leave\s+a\s+comment|comment\s+below)\b|"
     r"\b(in\s+this\s+video|in\s+the\s+next\s+video|in\s+the\s+next\s+lecture|next\s+lecture\s+onwards)\b|"
@@ -63,7 +66,7 @@ VIDEO_NOISE_PATTERN = re.compile(
 def extract_key_sentences(text: str) -> List[str]:
     """Splits text into clean sentences suitable for grounding, strictly filtering video noise and boilerplate."""
     # Split on sentence boundaries
-    raw = re.split(r"(?<=[.!?])\s+", text.strip())
+    raw = re.split(r"(?<=[.!?।])\s+", text.strip())
     sentences = []
     for s in raw:
         clean = s.strip()
@@ -77,6 +80,18 @@ def extract_key_sentences(text: str) -> List[str]:
         if len(words) >= 6 and 35 <= len(clean) <= 220 and not clean.startswith("#") and not clean.startswith("["):
             sentences.append(clean)
     return sentences
+
+
+_QUIZ_WORD = re.compile(r"[^\W_]+(?:[-’'][^\W_]+)*")
+
+
+def _quiz_word_spans(text: str) -> Iterator[Tuple[str, int, int]]:
+    # Python's word class omits combining marks, including Hindi vowel signs.
+    # Match with same-width placeholders, then take the original source spans.
+    marked = "".join("a" if unicodedata.category(char).startswith("M") else char for char in text)
+    for match in _QUIZ_WORD.finditer(marked):
+        start, end = match.span()
+        yield text[start:end], start, end
 
 
 async def _evaluate_short_answer_llm(question: Dict[str, Any], student_answer: str) -> Dict[str, Any]:
@@ -133,7 +148,7 @@ Output pure JSON adhering to this exact schema:
                     gemini_model = get_settings().GEMINI_MODEL
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent"
                     _gemini_headers = {"x-goog-api-key": api_key}
-                    payload = {
+                    payload: Dict[str, Any] = {
                         "contents": [{"parts": [{"text": prompt}]}],
                         "systemInstruction": {"parts": [{"text": system_instruction}]},
                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1}
@@ -344,21 +359,25 @@ def generate_no_key_questions(
         # Fallback to taking snippet from chunk
         for chunk in chunks:
             start_sec = int(chunk.get("start_sec") or 0)
+            content = chunk.get("content", "")
+            snippet = content[:120].strip()
+            if len(content) > 120 and not content[119].isspace() and not content[120].isspace():
+                snippet = snippet.rsplit(maxsplit=1)[0] if any(char.isspace() for char in snippet) else ""
+            if VIDEO_NOISE_PATTERN.search(snippet):
+                continue
             candidates.append({
                 "chunk_id": chunk["id"],
                 "lesson_id": chunk.get("lesson_id"),
                 "start_sec": start_sec,
                 "end_sec": int(chunk.get("end_sec") or start_sec),
-                "sentence": chunk.get("content", "")[:120].strip(),
-                "content": chunk.get("content", "")
+                "sentence": snippet,
+                "content": content
             })
 
     # Pick up to question_count candidates
-    random.seed(42)  # Deterministic seed for reproducible tests
-    selected = random.sample(candidates, min(len(candidates), question_count))
-
-    # Collect distinct sentences to use as distractors
-    all_sentences = [c["sentence"] for c in candidates]
+    rng = random.Random(42)
+    candidates = [candidate for candidate in candidates if any(_quiz_word_spans(candidate["sentence"]))]
+    selected = rng.sample(candidates, min(len(candidates), question_count))
 
     questions = []
     for idx, item in enumerate(selected):
@@ -366,47 +385,38 @@ def generate_no_key_questions(
         chunk_id = item["chunk_id"]
         lesson_id = item["lesson_id"]
 
-        # Formulate grounded question
-        # If sentence contains "is" or "are" or "means", turn into inquiry
-        if re.search(r"\b(is|are|means|defined as|refers to)\b", quote, re.IGNORECASE):
-            parts = re.split(r"\b(is|are|means|defined as|refers to)\b", quote, maxsplit=1, flags=re.IGNORECASE)
-            subject = parts[0].strip()
-            predicate = parts[1].strip() + " " + parts[2].strip() if len(parts) >= 3 else quote
-            question_text = f"According to the cited material, what is stated regarding '{subject}'?"
-            correct_option = f"{subject} {predicate}"
+        words = list(_quiz_word_spans(quote))
+        target = next((word for word in words if word[0].isascii() and word[0].isdecimal() and len(word[0]) < 12), None)
+        if target is None:
+            target = max(words, key=lambda word: len(word[0]))
+        correct_option, start, end = target
+        stem = quote[:start] + "____" + quote[end:]
+        question_text = f'Complete the sentence from the lesson: “{stem}”'
+
+        if correct_option.isascii() and correct_option.isdecimal() and len(correct_option) < 12:
+            number = int(correct_option)
+            distractors = [str(number + offset) for offset in (1, 2, 3)]
         else:
-            # Extract key concept or formulate meaningful question
-            question_text = f"Based on the course lecture content, which statement accurately describes the core principle of this topic?"
-            correct_option = quote
-
-        # Build 3 plausible distractors from other clean sentences or academic formulations
-        distractors = [s for s in all_sentences if s != quote and len(s) > 25]
-        academic_fallbacks = [
-            "It restricts memory structures strictly to linear sequential arrays without state transitions.",
-            "It eliminates boundary validation checks by executing unbounded randomized trials.",
-            "It is formulated as an undecidable model with zero computational constraints.",
-            "It assumes instantaneous unbounded storage without state persistence.",
-        ]
-        fb_idx = 0
-        while len(distractors) < 3:
-            distractors.append(academic_fallbacks[fb_idx % len(academic_fallbacks)])
-            fb_idx += 1
-
-        chosen_distractors = random.sample(distractors, 3)
-
-        options = [correct_option] + chosen_distractors
-        # Shuffle options deterministically
-        shuffled_indices = list(range(4))
-        random.shuffle(shuffled_indices)
-        shuffled_options = [options[i] for i in shuffled_indices]
-        correct_index = shuffled_options.index(correct_option)
+            distractors = list(dict.fromkeys(
+                word.casefold() for candidate in candidates
+                for word, _, _ in _quiz_word_spans(candidate["sentence"])
+                if len(word) >= 4 and word.casefold() != correct_option.casefold()
+            ))
+        options = [correct_option, *rng.sample(distractors, min(3, len(distractors)))]
+        for word in ("value", "result", "operation", "reference"):
+            if len(options) == 4:
+                break
+            if word.casefold() not in {option.casefold() for option in options}:
+                options.append(word)
+        rng.shuffle(options)
+        correct_index = options.index(correct_option)
 
         q_id = f"q_{idx}_{uuid.uuid4().hex[:6]}"
         t_sec = int(item.get("start_sec") or 0)
         h, rem = divmod(t_sec, 3600)
-        m, s = divmod(rem, 60)
-        t_str = f"[{h:02d}:{m:02d}:{s:02d}]" if h > 0 else f"[{m:02d}:{s:02d}]"
-        explanation = f"Grounded directly in cited chunk [{chunk_id}] at {t_str}: \"{quote}\""
+        m, seconds = divmod(rem, 60)
+        t_str = f"[{h:02d}:{m:02d}:{seconds:02d}]" if h > 0 else f"[{m:02d}:{seconds:02d}]"
+        explanation = f"From the lesson at {t_str}: \"{quote}\""
 
         questions.append({
             "id": q_id,
@@ -417,7 +427,7 @@ def generate_no_key_questions(
             "replay_url": f"#seek={t_sec}",
             "quote": quote,
             "question": question_text,
-            "options": shuffled_options,
+            "options": options,
             "correct_index": correct_index,
             "explanation": explanation,
             "question_type": "mcq",
@@ -439,8 +449,8 @@ def generate_no_key_questions(
             lesson_id = item["lesson_id"]
             sa_t_sec = int(item.get("start_sec") or 0)
             h, rem = divmod(sa_t_sec, 3600)
-            m, s = divmod(rem, 60)
-            sa_t_str = f"[{h:02d}:{m:02d}:{s:02d}]" if h > 0 else f"[{m:02d}:{s:02d}]"
+            m, seconds = divmod(rem, 60)
+            sa_t_str = f"[{h:02d}:{m:02d}:{seconds:02d}]" if h > 0 else f"[{m:02d}:{seconds:02d}]"
 
             if re.search(r"\b(is|are|means|defined as|refers to)\b", quote, re.IGNORECASE):
                 parts = re.split(r"\b(is|are|means|defined as|refers to)\b", quote, maxsplit=1, flags=re.IGNORECASE)
@@ -496,13 +506,14 @@ async def generate_llm_questions(
 
     combined_evidence = "\n---\n".join(evidence_parts)
 
-    prompt_hash = compute_sha256(f"quiz:{question_count}:{quiz_type}:{combined_evidence}")
+    minimum_verified = 2 if quiz_type == "mock_exam" else min(2, question_count)
+    prompt_hash = compute_sha256(f"quiz-v2:{question_count}:{quiz_type}:{combined_evidence}")
     if conn is not None:
         cached_str = get_cached_response(conn, prompt_hash)
         if cached_str:
             try:
                 cached_qs = json.loads(cached_str)
-                if isinstance(cached_qs, list) and len(cached_qs) >= 2:
+                if isinstance(cached_qs, list) and len(cached_qs) >= minimum_verified:
                     logger.info("llm_cache hit for generate_llm_questions")
                     return cached_qs
             except Exception:
@@ -615,7 +626,7 @@ Output pure JSON adhering to this schema:
 
     try:
         async with httpx.AsyncClient(timeout=35.0) as client:
-            llm_qs = []
+            llm_qs: List[Dict[str, Any]] = []
             active_p = (get_settings().ACTIVE_LLM_PROVIDER or "auto").lower()
             providers = ["gemini", "groq", "openrouter"]
             if active_p in providers:
@@ -628,7 +639,7 @@ Output pure JSON adhering to this schema:
                         model_used = get_settings().GEMINI_MODEL
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_used}:generateContent"
                         _gemini_headers = {"x-goog-api-key": api_key}
-                        payload = {
+                        payload: Dict[str, Any] = {
                             "contents": [{"parts": [{"text": prompt}]}],
                             "systemInstruction": {"parts": [{"text": system_instruction}]},
                             "generationConfig": {
@@ -640,12 +651,12 @@ Output pure JSON adhering to this schema:
                         if resp.status_code == 200:
                             data = resp.json()
                             raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                            parsed = json.loads(raw_text)
+                            parsed = parse_llm_json(raw_text)
                             llm_qs = parsed.get("questions", [])
                         else:
-                            logger.warning(f"Gemini API returned status {resp.status_code}: {resp.text[:200]}; trying fallback")
+                            logger.warning(f"Gemini API returned status {resp.status_code}; trying fallback")
                     except Exception as e:
-                        logger.warning(f"Gemini quiz call failed: {e}; trying fallback")
+                        logger.warning(f"Gemini quiz call failed ({type(e).__name__}); trying fallback")
 
                 elif p == "groq" and not llm_qs and groq_key:
                     try:
@@ -668,12 +679,12 @@ Output pure JSON adhering to this schema:
                         if resp.status_code == 200:
                             data = resp.json()
                             raw_text = data["choices"][0]["message"]["content"]
-                            parsed = json.loads(raw_text)
+                            parsed = parse_llm_json(raw_text)
                             llm_qs = parsed.get("questions", [])
                         else:
-                            logger.warning(f"Groq API returned status {resp.status_code}: {resp.text[:200]}; trying fallback")
+                            logger.warning(f"Groq API returned status {resp.status_code}; trying fallback")
                     except Exception as e:
-                        logger.warning(f"Groq quiz call failed: {e}; trying fallback")
+                        logger.warning(f"Groq quiz call failed ({type(e).__name__}); trying fallback")
 
                 elif p == "openrouter" and not llm_qs and openrouter_key:
                     try:
@@ -696,15 +707,17 @@ Output pure JSON adhering to this schema:
                         if resp.status_code == 200:
                             data = resp.json()
                             raw_text = data["choices"][0]["message"]["content"]
-                            parsed = json.loads(raw_text)
+                            parsed = parse_llm_json(raw_text)
                             llm_qs = parsed.get("questions", [])
                         else:
-                            logger.warning(f"OpenRouter API returned status {resp.status_code}: {resp.text[:200]}; trying fallback")
+                            logger.warning(f"OpenRouter API returned status {resp.status_code}; trying fallback")
                     except Exception as e:
-                        logger.warning(f"OpenRouter quiz call failed: {e}; trying fallback")
+                        logger.warning(f"OpenRouter quiz call failed ({type(e).__name__}); trying fallback")
 
             verified_qs = []
             for idx, q in enumerate(llm_qs):
+                if not isinstance(q, dict) or not isinstance(q.get("quote"), str):
+                    continue
                 cid = q.get("chunk_id")
                 quote = q.get("quote", "").strip()
                 q_type = q.get("question_type", "mcq")
@@ -719,14 +732,22 @@ Output pure JSON adhering to this schema:
                         if q_norm.lower() in c_norm.lower():
                             quote_valid = True
 
+                if q_type != "short_answer":
+                    options = q.get("options")
+                    correct = q.get("correct_index")
+                    if (not isinstance(options, list) or len(options) != 4
+                            or not all(isinstance(option, str) and option.strip() for option in options)
+                            or len({option.strip().casefold() for option in options}) != 4
+                            or type(correct) is not int or not 0 <= correct < 4):
+                        continue
                 if quote_valid:
                     q["id"] = f"q_{idx}_{uuid.uuid4().hex[:6]}"
                     chunk_row = next((c for c in chunks if c["id"] == cid), None)
                     q["lesson_id"] = chunk_row.get("lesson_id") if chunk_row else None
                     t_sec = int(chunk_row.get("start_sec") or 0) if chunk_row else 0
                     h, rem = divmod(t_sec, 3600)
-                    m, s = divmod(rem, 60)
-                    t_str = f"[{h:02d}:{m:02d}:{s:02d}]" if h > 0 else f"[{m:02d}:{s:02d}]"
+                    m, seconds = divmod(rem, 60)
+                    t_str = f"[{h:02d}:{m:02d}:{seconds:02d}]" if h > 0 else f"[{m:02d}:{seconds:02d}]"
                     q["timestamp_sec"] = t_sec
                     q["timestamp_str"] = t_str
                     q["replay_url"] = f"#seek={t_sec}"
@@ -748,12 +769,12 @@ Output pure JSON adhering to this schema:
                         q["sample_solution"] = None
                     verified_qs.append(q)
 
-            if len(verified_qs) >= 2:
+            if len(verified_qs) >= minimum_verified:
                 if conn is not None:
                     set_cached_response(conn, prompt_hash, model_used, json.dumps(verified_qs))
                 return verified_qs
     except Exception as e:
-        logger.warning(f"LLM quiz generation failed or rejected ({e}); falling back to deterministic generation.")
+        logger.warning(f"LLM quiz generation failed or rejected ({type(e).__name__}); falling back to deterministic generation.")
     return generate_no_key_questions(chunks, question_count, quiz_type)
 
 async def _generate_diagnostic_questions_llm(
@@ -834,7 +855,7 @@ async def _generate_diagnostic_questions_llm(
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{get_settings().GEMINI_MODEL}:generateContent"
                     _gemini_headers = {"x-goog-api-key": api_key}
-                    payload = {
+                    payload: Dict[str, Any] = {
                         "contents": [{"parts": [{"text": user_prompt}]}],
                         "systemInstruction": {"parts": [{"text": system_instruction}]},
                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.15}
@@ -1332,7 +1353,7 @@ def _create_missed_flashcard_safe(
     source_quote: Optional[str],
 ) -> None:
     """Create a flashcard for a missed quiz question with valid FK chunk_id and deduplication."""
-    q_hash = hashlib.sha256(f"{course_id}:{lesson_id or ''}:{front.strip().lower()}".encode("utf-8")).hexdigest()[:32]
+    q_hash: Optional[str] = hashlib.sha256(f"{course_id}:{lesson_id or ''}:{front.strip().lower()}".encode("utf-8")).hexdigest()[:32]
     try:
         existing = conn.execute(
             "SELECT id FROM flashcards WHERE course_id = ? AND source_question_hash = ?;",

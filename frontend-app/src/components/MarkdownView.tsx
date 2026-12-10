@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import katex from 'katex';
@@ -113,7 +113,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     const styledCallouts = withIds
       .replace(
         /<blockquote>\s*<p>\[!IMPORTANT\]\s*/gi,
-        '<blockquote class="callout-important"><div class="text-xs font-bold uppercase tracking-wider text-[var(--accent)] mb-1">IMPORTANT</div><p>',
+        '<blockquote class="callout-important"><div class="text-xs font-bold uppercase tracking-wider text-[var(--accent-text)] mb-1">IMPORTANT</div><p>',
       )
       .replace(
         /<blockquote>\s*<p>\[!TIP\]\s*/gi,
@@ -121,7 +121,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       )
       .replace(
         /<blockquote>\s*<p>\[!NOTE\]\s*/gi,
-        '<blockquote class="callout-important"><div class="text-xs font-bold uppercase tracking-wider text-[var(--accent)] mb-1">NOTE</div><p>',
+        '<blockquote class="callout-important"><div class="text-xs font-bold uppercase tracking-wider text-[var(--accent-text)] mb-1">NOTE</div><p>',
       );
 
     // Wrap <pre> blocks with a 1-click Copy button and protect code blocks before timestamp pills
@@ -137,11 +137,10 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     });
 
     const withPills = htmlProtected
-      .replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (_, ts) => {
+      .replace(/<[^>]*>|\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (match, ts?: string) => {
+        if (!ts || !onSeekTimestamp) return match;
         const sec = parseTimestampToSec(ts);
-        const isActive =
-          activeTimeSec !== undefined && activeTimeSec >= sec && activeTimeSec < sec + 90;
-        return `<button type="button" class="ts-pill${isActive ? ' ts-pill-active' : ''}" data-seek-sec="${sec}" title="Jump video to ${ts}">▶ ${ts}</button>`;
+        return `<button type="button" class="ts-pill" data-seek-sec="${sec}" title="Jump video to ${ts}">▶ ${ts}</button>`;
       })
       .replace(/@@HTML_CODE_(\d+)@@/g, (_, idx) => htmlCodeBlocks[Number(idx)] || '');
 
@@ -150,7 +149,22 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       ADD_TAGS: ['button', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'annotation'],
       ADD_ATTR: ['id', 'data-seek-sec', 'data-copy-code', 'type', 'class', 'title', 'aria-hidden', 'xmlns', 'encoding'],
     });
-  }, [markdown, activeTimeSec]);
+  }, [markdown, !!onSeekTimestamp]);
+
+  useEffect(() => {
+    const timestamps = containerRef.current?.querySelectorAll<HTMLButtonElement>('[data-seek-sec]');
+    if (!timestamps) return;
+    let latest = -1;
+    if (activeTimeSec !== undefined) {
+      timestamps.forEach((button) => {
+        const seconds = Number(button.dataset.seekSec);
+        if (seconds <= activeTimeSec && seconds > latest) latest = seconds;
+      });
+    }
+    timestamps.forEach((button) => {
+      button.classList.toggle('ts-pill-active', latest >= 0 && Number(button.dataset.seekSec) === latest);
+    });
+  }, [activeTimeSec, sanitizedHtml]);
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
@@ -188,7 +202,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     setSelectionPopup({
       text: txt,
       top: Math.max(4, rect.top - parentRect.top - 42),
-      left: Math.min(parentRect.width - 240, Math.max(8, rect.left - parentRect.left)),
+      left: Math.max(0, Math.min(parentRect.width - 175, rect.left - parentRect.left)),
     });
   };
 

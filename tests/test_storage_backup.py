@@ -10,11 +10,10 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.database import get_db, init_connection
 from backend.migrations.runner import apply_migrations
-from backend.config import DB_PATH
 
 
 @pytest.fixture
-def client_with_db():
+def client_with_db(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_db = Path(tmpdir) / "app.db"
         apply_migrations(tmp_db)
@@ -39,14 +38,11 @@ def client_with_db():
 
         app.dependency_overrides[get_db] = override_db
         # Temporarily point DB_PATH to tmp_db for backup test
-        import backend.routers.settings as settings_mod
-        orig_db_path = settings_mod.DB_PATH
-        settings_mod.DB_PATH = tmp_db
+        monkeypatch.setattr("backend.config.DB_PATH", tmp_db)
 
         with TestClient(app) as client:
             yield client, cid, tmp_db
 
-        settings_mod.DB_PATH = orig_db_path
         app.dependency_overrides.clear()
 
 

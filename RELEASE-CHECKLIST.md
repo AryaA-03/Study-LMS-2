@@ -1,0 +1,11 @@
+# Study LMS 2 release gates
+
+The [keyless Mac demo](README.md#keyless-mac-demo) uses synthetic data and binds
+only to loopback. It proves the local demo flow. A release candidate must pass
+every gate below before publication or sale.
+
+- **Tenant isolation** — Prove default-deny authentication and cross-tenant denial for every API, upload, download, job, cache, and backup. Verify production startup fails closed when auth or required secret configuration is missing. Verify HTTPS, abuse controls, account deletion and export, backup restoration, and rollback on the target environment.
+- **Zero-secret package** — Build from a clean checkout using the restricted Docker context. Inspect the actual build context, image layers, distributed archives, frontend bundle, and logs for credentials, personal records, private media, and real databases. Explicitly exclude demo and development state from production artifacts. Verify the image starts as nonroot on the intended deployment platform. The local demo does not prove these release properties.
+- **Source consent and terms** — Verify permission to process, store, and display each supported kind of source, including captions and embeds. Use authorized media and original assets. Confirm provider data-use terms, user disclosures, and any region or plan restrictions before sending user material. Verify graceful behavior when captions or playback are unavailable. [YouTube developer policies](https://developers.google.com/youtube/terms/developer-policies) · [YouTube player requirements](https://developers.google.com/youtube/terms/required-minimum-functionality) · [Gemini API terms](https://ai.google.dev/gemini-api/terms)
+- **Private and demo separation** — Test that the demo cannot reach personal storage, credentials, paid providers, or production services. Keep its files ephemeral, assets synthetic, and routes restricted. Keep private and production environments separate with explicit authentication and storage configuration.
+- **Release approval** — Verify real source ingestion, timestamp playback, provider provenance, accessibility, documented support and privacy obligations, and limits on provider cost. Obtain Arya's approval for hosting, accounts, pricing, payments, and publication after reviewing the evidence.

@@ -233,7 +233,7 @@ def test_instant_repack_zero_llm_and_content_preservation(temp_db, monkeypatch):
     gen_res = client.post(f"/api/courses/{course_id}/schedule/generate")
     assert gen_res.status_code == 200
     sched0 = gen_res.json()
-    first_alloc_id = sched0["days"][0]["allocations"][0]["id"]
+    first_alloc_id = next(a for day in sched0["days"] for a in day["allocations"])["id"]
 
     # Mark Clip 1 as completed
     comp_res = client.post(f"/api/courses/{course_id}/schedule/allocations/{first_alloc_id}/complete")

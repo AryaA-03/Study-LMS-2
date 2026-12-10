@@ -116,7 +116,7 @@ export const SettingsModal: React.FC<{
           ? geminiModel
           : activeProvider === 'groq'
           ? groqModel
-          : ollamaModel;
+          : activeProvider === 'apple' ? 'System model' : ollamaModel;
 
       onToast(`Saved! Active provider: ${activeProvider.toUpperCase()} (${activeModelName})`);
       setGeminiKey('');
@@ -182,12 +182,12 @@ export const SettingsModal: React.FC<{
         <div className="rounded-xl border-2 border-[var(--accent)] bg-[var(--bg-card)] p-4 space-y-3.5 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
             <div>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
+              <span className="text-xs font-bold uppercase tracking-wider text-[var(--accent-text)]">
                 Active AI Engine
               </span>
               <h3 className="text-sm font-semibold text-[var(--fg-primary)] flex items-center gap-1.5 mt-0.5">
-                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                Using: <span className="font-mono text-xs px-2 py-0.5 rounded bg-[var(--accent-subtle)] text-[var(--accent)]">{activeProvider.toUpperCase()}</span>
+                <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
+                Using: <span className="font-mono text-xs px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)]">{activeProvider.toUpperCase()}</span>
                 <span className="text-xs text-[var(--fg-muted)] font-mono">({currentActiveModel})</span>
               </h3>
             </div>
@@ -198,7 +198,7 @@ export const SettingsModal: React.FC<{
                 disabled={busy}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 font-semibold text-[var(--fg-primary)] hover:border-[var(--accent)] transition"
               >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5 text-[var(--accent)]" />}
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                 Test Active Engine
               </button>
             </div>
@@ -215,6 +215,7 @@ export const SettingsModal: React.FC<{
                 { id: 'gemini', label: 'Google Gemini', badge: settings.has_gemini_key ? '✓ Key' : 'No Key' },
                 { id: 'groq', label: 'Groq', badge: settings.has_groq_key ? '✓ Key' : 'No Key' },
                 { id: 'ollama', label: 'Ollama', badge: 'Local' },
+                { id: 'apple', label: 'Apple Intelligence', badge: 'On-device' },
                 { id: 'auto', label: 'Auto (Fallback)', badge: 'Chain' },
               ].map((p) => {
                 const isSelected = activeProvider === p.id;
@@ -225,12 +226,12 @@ export const SettingsModal: React.FC<{
                     onClick={() => setActiveProvider(p.id)}
                     className={`flex flex-col items-start rounded-lg border p-2 text-left transition ${
                       isSelected
-                        ? 'border-[var(--accent)] bg-[var(--accent-subtle)] text-[var(--accent)] font-bold ring-1 ring-[var(--accent)]'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-bold ring-1 ring-[var(--accent)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
                     }`}
                   >
                     <span className="text-xs">{p.label}</span>
-                    <span className={`text-[10px] mt-0.5 ${isSelected ? 'text-[var(--accent)]' : 'text-[var(--fg-muted)]'}`}>
+                    <span className={`text-xs mt-0.5 ${isSelected ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]'}`}>
                       {p.badge}
                     </span>
                   </button>
@@ -245,7 +246,7 @@ export const SettingsModal: React.FC<{
               <label className="font-semibold text-[var(--fg-primary)]">
                 Active Model for {activeProvider.toUpperCase()}:
               </label>
-              <span className="text-[10px] text-[var(--fg-muted)]">
+              <span className="text-xs text-[var(--fg-muted)]">
                 Click a preset below or type any custom model
               </span>
             </div>
@@ -265,13 +266,13 @@ export const SettingsModal: React.FC<{
                       key={m.id}
                       type="button"
                       onClick={() => setOpenrouterModel(m.id)}
-                      className={`rounded-md px-2 py-1 text-[11px] border transition ${
+                      className={`rounded-md px-2 py-1 text-xs border transition ${
                         openrouterModel === m.id
                           ? 'border-[var(--accent)] bg-[var(--accent)] text-white font-semibold'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      {m.label} <span className="opacity-75 text-[9px]">({m.badge})</span>
+                      {m.label} <span className="opacity-75 text-xs">({m.badge})</span>
                     </button>
                   ))}
                 </div>
@@ -293,13 +294,13 @@ export const SettingsModal: React.FC<{
                       key={m.id}
                       type="button"
                       onClick={() => setGeminiModel(m.id)}
-                      className={`rounded-md px-2 py-1 text-[11px] border transition ${
+                      className={`rounded-md px-2 py-1 text-xs border transition ${
                         geminiModel === m.id
                           ? 'border-[var(--accent)] bg-[var(--accent)] text-white font-semibold'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      {m.label} <span className="opacity-75 text-[9px]">({m.badge})</span>
+                      {m.label} <span className="opacity-75 text-xs">({m.badge})</span>
                     </button>
                   ))}
                 </div>
@@ -321,13 +322,13 @@ export const SettingsModal: React.FC<{
                       key={m.id}
                       type="button"
                       onClick={() => setGroqModel(m.id)}
-                      className={`rounded-md px-2 py-1 text-[11px] border transition ${
+                      className={`rounded-md px-2 py-1 text-xs border transition ${
                         groqModel === m.id
                           ? 'border-[var(--accent)] bg-[var(--accent)] text-white font-semibold'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      {m.label} <span className="opacity-75 text-[9px]">({m.badge})</span>
+                      {m.label} <span className="opacity-75 text-xs">({m.badge})</span>
                     </button>
                   ))}
                 </div>
@@ -349,13 +350,13 @@ export const SettingsModal: React.FC<{
                       key={m.id}
                       type="button"
                       onClick={() => setOllamaModel(m.id)}
-                      className={`rounded-md px-2 py-1 text-[11px] border transition ${
+                      className={`rounded-md px-2 py-1 text-xs border transition ${
                         ollamaModel === m.id
                           ? 'border-[var(--accent)] bg-[var(--accent)] text-white font-semibold'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      {m.label} <span className="opacity-75 text-[9px]">({m.badge})</span>
+                      {m.label} <span className="opacity-75 text-xs">({m.badge})</span>
                     </button>
                   ))}
                 </div>
@@ -363,7 +364,7 @@ export const SettingsModal: React.FC<{
             )}
 
             {activeProvider === 'auto' && (
-              <div className="text-[11px] text-[var(--fg-muted)] py-1">
+              <div className="text-xs text-[var(--fg-muted)] py-1">
                 Auto mode dynamically routes calls: Gemini ({geminiModel}) → Groq ({groqModel}) → OpenRouter ({openrouterModel}) → Ollama ({ollamaModel}).
               </div>
             )}
@@ -374,10 +375,10 @@ export const SettingsModal: React.FC<{
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="font-bold text-[var(--fg-primary)] flex items-center gap-1.5">
-              <Key className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <Key className="h-3.5 w-3.5 text-[var(--accent-text)]" />
               Provider Credentials & Saved Models (.env)
             </h3>
-            <span className="text-[10px] text-[var(--fg-muted)]">
+            <span className="text-xs text-[var(--fg-muted)]">
               All keys stay saved locally. Leaving a key field blank keeps your existing key intact.
             </span>
           </div>
@@ -391,7 +392,7 @@ export const SettingsModal: React.FC<{
                 <span className="font-bold text-[var(--fg-primary)] flex items-center gap-1">
                   OpenRouter
                   {settings.has_openrouter_key && (
-                    <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--success)] font-medium">
+                    <span className="inline-flex items-center gap-0.5 text-xs text-[var(--success)] font-medium">
                       <CheckCircle2 className="h-3 w-3" /> Key Saved
                     </span>
                   )}
@@ -401,12 +402,12 @@ export const SettingsModal: React.FC<{
                     <button
                       type="button"
                       onClick={() => setActiveProvider('openrouter')}
-                      className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                      className="text-xs px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                     >
                       Set Active
                     </button>
                   ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-subtle)] text-[var(--accent)] font-bold">
+                    <span className="text-xs px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-bold">
                       ACTIVE
                     </span>
                   )}
@@ -414,7 +415,7 @@ export const SettingsModal: React.FC<{
                     type="button"
                     onClick={() => handleTestProvider('openrouter')}
                     disabled={busy}
-                    className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
+                    className="text-xs px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
                   >
                     Test
                   </button>
@@ -422,7 +423,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   API Key:
                 </label>
                 <input
@@ -435,7 +436,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   Model Slug:
                 </label>
                 <input
@@ -456,7 +457,7 @@ export const SettingsModal: React.FC<{
                 <span className="font-bold text-[var(--fg-primary)] flex items-center gap-1">
                   Google Gemini
                   {settings.has_gemini_key && (
-                    <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--success)] font-medium">
+                    <span className="inline-flex items-center gap-0.5 text-xs text-[var(--success)] font-medium">
                       <CheckCircle2 className="h-3 w-3" /> Key Saved
                     </span>
                   )}
@@ -466,12 +467,12 @@ export const SettingsModal: React.FC<{
                     <button
                       type="button"
                       onClick={() => setActiveProvider('gemini')}
-                      className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                      className="text-xs px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                     >
                       Set Active
                     </button>
                   ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-subtle)] text-[var(--accent)] font-bold">
+                    <span className="text-xs px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-bold">
                       ACTIVE
                     </span>
                   )}
@@ -479,7 +480,7 @@ export const SettingsModal: React.FC<{
                     type="button"
                     onClick={() => handleTestProvider('gemini')}
                     disabled={busy}
-                    className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
+                    className="text-xs px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
                   >
                     Test
                   </button>
@@ -487,7 +488,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   API Key:
                 </label>
                 <input
@@ -500,7 +501,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   Model Slug:
                 </label>
                 <input
@@ -521,7 +522,7 @@ export const SettingsModal: React.FC<{
                 <span className="font-bold text-[var(--fg-primary)] flex items-center gap-1">
                   Groq
                   {settings.has_groq_key && (
-                    <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--success)] font-medium">
+                    <span className="inline-flex items-center gap-0.5 text-xs text-[var(--success)] font-medium">
                       <CheckCircle2 className="h-3 w-3" /> Key Saved
                     </span>
                   )}
@@ -531,12 +532,12 @@ export const SettingsModal: React.FC<{
                     <button
                       type="button"
                       onClick={() => setActiveProvider('groq')}
-                      className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                      className="text-xs px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                     >
                       Set Active
                     </button>
                   ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-subtle)] text-[var(--accent)] font-bold">
+                    <span className="text-xs px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-bold">
                       ACTIVE
                     </span>
                   )}
@@ -544,7 +545,7 @@ export const SettingsModal: React.FC<{
                     type="button"
                     onClick={() => handleTestProvider('groq')}
                     disabled={busy}
-                    className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
+                    className="text-xs px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
                   >
                     Test
                   </button>
@@ -552,7 +553,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   API Key:
                 </label>
                 <input
@@ -565,7 +566,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">
                   Model Slug:
                 </label>
                 <input
@@ -591,12 +592,12 @@ export const SettingsModal: React.FC<{
                     <button
                       type="button"
                       onClick={() => setActiveProvider('ollama')}
-                      className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                      className="text-xs px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                     >
                       Set Active
                     </button>
                   ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--accent-subtle)] text-[var(--accent)] font-bold">
+                    <span className="text-xs px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-bold">
                       ACTIVE
                     </span>
                   )}
@@ -604,7 +605,7 @@ export const SettingsModal: React.FC<{
                     type="button"
                     onClick={() => handleTestProvider('ollama')}
                     disabled={busy}
-                    className="text-[10px] px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
+                    className="text-xs px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] text-[var(--fg-primary)]"
                   >
                     Test
                   </button>
@@ -613,7 +614,7 @@ export const SettingsModal: React.FC<{
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">Ollama Base URL:</label>
+                  <label className="mb-1 block text-xs text-[var(--fg-secondary)]">Ollama Base URL:</label>
                   <input
                     value={ollamaUrl}
                     onChange={(e) => setOllamaUrl(e.target.value)}
@@ -621,7 +622,7 @@ export const SettingsModal: React.FC<{
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">Ollama Model:</label>
+                  <label className="mb-1 block text-xs text-[var(--fg-secondary)]">Ollama Model:</label>
                   <input
                     value={ollamaModel}
                     onChange={(e) => setOllamaModel(e.target.value)}
@@ -631,7 +632,7 @@ export const SettingsModal: React.FC<{
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--fg-secondary)]">Local Whisper Speech Model:</label>
+                <label className="mb-1 block text-xs text-[var(--fg-secondary)]">Local Whisper Speech Model:</label>
                 <select
                   value={whisperModel}
                   onChange={(e) => setWhisperModel(e.target.value)}

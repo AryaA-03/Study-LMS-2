@@ -17,6 +17,7 @@ interface YouTubePlayerProps {
   seekRequest?: { sec: number; ts: number } | null;
   lessonTitle?: string;
   onTimeUpdate?: (sec: number) => void;
+  onRangeEnd?: () => void;
 }
 
 let ytApiPromise: Promise<void> | null = null;
@@ -54,32 +55,64 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
   seekRequest,
   lessonTitle,
   onTimeUpdate,
+  onRangeEnd,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<any>(null);
   const readyRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
+  const attemptRef = useRef<{ seconds: number; deadline: number; firstTime?: number } | null>(null);
+  const requestedTimeRef = useRef(startSec);
+  const freshStartRef = useRef<number | null>(null);
+  const reachedEndRef = useRef(false);
+  const rangeEndCallback = useRef(onRangeEnd);
+  rangeEndCallback.current = onRangeEnd;
+
+  const signalRangeEnd = () => {
+    if (reachedEndRef.current) return;
+    reachedEndRef.current = true;
+    attemptRef.current = null;
+    rangeEndCallback.current?.();
+  };
   const [embedError, setEmbedError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+
+  const destroyPlayer = () => {
+    try {
+      playerRef.current?.destroy();
+    } catch {
+      // The iframe may already have been removed.
+    }
+    playerRef.current = null;
+    readyRef.current = false;
+  };
+
+  const startAttempt = (seconds: number) => {
+    requestedTimeRef.current = seconds;
+    attemptRef.current = { seconds, deadline: performance.now() + 12000 };
+  };
 
   const resolvedId = extractVideoId(videoId, videoUrl);
 
   useEffect(() => {
     setEmbedError(false);
+    reachedEndRef.current = false;
+    const freshStart = freshStartRef.current;
+    freshStartRef.current = null;
+    if (freshStart !== null) {
+      destroyPlayer();
+      pendingSeekRef.current = null;
+    } else {
+      requestedTimeRef.current = startSec;
+      attemptRef.current = null;
+    }
     if (!resolvedId) {
-      if (playerRef.current) {
-        try {
-          playerRef.current.destroy();
-        } catch {
-          // ignore
-        }
-        playerRef.current = null;
-        readyRef.current = false;
-      }
+      destroyPlayer();
       return;
     }
 
     let cancelled = false;
-    loadYTApi().then(() => {
+    const initialize = () => {
       if (cancelled || !containerRef.current) return;
       if (playerRef.current && readyRef.current) {
         try {
@@ -91,11 +124,12 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
           if (playbackSpeed) playerRef.current.setPlaybackRate(playbackSpeed);
           return;
         } catch {
-          // rebuild below
+          destroyPlayer();
         }
       }
 
-      containerRef.current.innerHTML = '';
+      destroyPlayer();
+      containerRef.current.replaceChildren();
       const mountEl = document.createElement('div');
       containerRef.current.appendChild(mountEl);
 
@@ -106,15 +140,19 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
         playerVars: {
           rel: 0,
           modestbranding: 1,
-          start: Math.floor(startSec || 0),
+          origin: window.location.origin,
+          start: Math.floor(freshStart ?? startSec),
           ...(endSec && endSec > (startSec || 0) ? { end: Math.floor(endSec) } : {}),
         },
         events: {
           onReady: (ev: any) => {
+            if (ev.target !== playerRef.current) return;
             readyRef.current = true;
             try {
               if (playbackSpeed) ev.target.setPlaybackRate(playbackSpeed);
-              if (pendingSeekRef.current !== null) {
+              if (freshStart !== null) {
+                ev.target.playVideo();
+              } else if (pendingSeekRef.current !== null) {
                 ev.target.seekTo(pendingSeekRef.current, true);
                 ev.target.playVideo();
                 pendingSeekRef.current = null;
@@ -123,47 +161,58 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
               // ignore
             }
           },
-          onError: () => setEmbedError(true),
+          onStateChange: (event: any) => {
+            if (event.target === playerRef.current && event.data === 0) signalRangeEnd();
+          },
+          onError: (event: any) => {
+            if (event.target !== playerRef.current) return;
+            attemptRef.current = null;
+            setEmbedError(true);
+          },
         },
       });
-    });
+    };
+    if (window.YT?.Player) initialize();
+    else loadYTApi().then(initialize);
 
     return () => {
       cancelled = true;
     };
-  }, [resolvedId, startSec, endSec]);
+  }, [resolvedId, startSec, endSec, retryCount]);
+
+  useEffect(() => destroyPlayer, []);
 
   useEffect(() => {
-    return () => {
-      if (playerRef.current) {
-        try {
-          playerRef.current.destroy();
-        } catch {
-          // ignore
-        }
-        playerRef.current = null;
-        readyRef.current = false;
-      }
-    };
-  }, []);
-
-
-  useEffect(() => {
-    if (!onTimeUpdate) return;
     const timer = window.setInterval(() => {
       try {
-        if (playerRef.current && readyRef.current && typeof playerRef.current.getPlayerState === 'function') {
-          if (playerRef.current.getPlayerState() === 1) {
-            const cur = Math.floor(playerRef.current.getCurrentTime() || 0);
-            onTimeUpdate(cur);
+        const player = readyRef.current ? playerRef.current : null;
+        const playing = player?.getPlayerState() === 1;
+        const cur: number = playing ? player.getCurrentTime() || 0 : 0;
+        const attempt = attemptRef.current;
+        if (playing && endSec != null && endSec > startSec && cur >= endSec) {
+          player.pauseVideo();
+          onTimeUpdate?.(endSec);
+          signalRangeEnd();
+        } else if (playing) {
+          onTimeUpdate?.(Math.floor(cur));
+        }
+        if (attemptRef.current && attempt) {
+          if (playing && Math.abs(cur - attempt.seconds) < 8) {
+            attempt.firstTime ??= cur;
+            if (cur > attempt.firstTime + 0.2) attemptRef.current = null;
+          }
+          if (attemptRef.current && performance.now() >= attempt.deadline) {
+            attemptRef.current = null;
+            player?.pauseVideo();
+            setEmbedError(true);
           }
         }
       } catch {
         // ignore
       }
-    }, 1000);
+    }, 250);
     return () => window.clearInterval(timer);
-  }, [onTimeUpdate]);
+  }, [endSec, startSec, onTimeUpdate]);
 
   useEffect(() => {
     if (playerRef.current && readyRef.current && playbackSpeed) {
@@ -177,7 +226,12 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
 
   useEffect(() => {
     if (!seekRequest) return;
-    if (playerRef.current && readyRef.current) {
+    reachedEndRef.current = false;
+    startAttempt(seekRequest.sec);
+    if (embedError) {
+      freshStartRef.current = seekRequest.sec;
+      setRetryCount((count) => count + 1);
+    } else if (playerRef.current && readyRef.current) {
       try {
         playerRef.current.seekTo(seekRequest.sec, true);
         playerRef.current.playVideo();
@@ -201,25 +255,29 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
     );
   }
 
-  if (embedError) {
-    return (
-      <div className="flex h-full w-full flex-col items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 text-center">
-        <p className="text-sm font-medium text-[var(--fg-primary)]">YouTube embed unavailable for this video</p>
-        <a
-          href={`https://www.youtube.com/watch?v=${resolvedId}&t=${Math.floor(startSec || 0)}s`}
-          target="_blank"
-          rel="noreferrer"
-          className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white"
-        >
-          Open on YouTube <ExternalLink className="h-3.5 w-3.5" />
-        </a>
-      </div>
-    );
-  }
-
   return (
     <div className="relative h-full w-full overflow-hidden rounded-xl bg-black shadow-sm">
-      <div ref={containerRef} className="h-full w-full" />
+      <div ref={containerRef} className={embedError ? 'hidden' : 'h-full w-full'} />
+      {embedError && (
+        <div role="status" className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[var(--bg-card)] p-4 text-center">
+          <p className="font-medium text-[var(--fg-primary)]">YouTube playback did not start here</p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button type="button" className="rounded-md border border-[var(--border-strong)] px-3 py-2 text-sm font-medium" onClick={() => {
+              const seconds = requestedTimeRef.current;
+              startAttempt(seconds);
+              freshStartRef.current = seconds;
+              setRetryCount((count) => count + 1);
+            }}>Retry in Study Desk</button>
+            <a
+              href={`https://www.youtube.com/watch?v=${resolvedId}&t=${Math.floor(requestedTimeRef.current)}s`}
+              target="_blank"
+              rel="noreferrer"
+              className="study-primary"
+            >Open on YouTube at this time <ExternalLink size={14} aria-hidden="true" /></a>
+          </div>
+          <p className="text-sm text-[var(--fg-secondary)]">On YouTube, stop at the end of this topic and return here to continue.</p>
+        </div>
+      )}
     </div>
   );
 };

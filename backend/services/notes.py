@@ -5,16 +5,21 @@ the lesson's transcript slice via the unified async LLMGateway (with 429 pacing,
 configured models, Ollama fallback, and max_tokens=4096).
 """
 
+import json
 import logging
 import re
 import sqlite3
+import unicodedata
 import uuid
 from datetime import datetime, timezone
+from html import escape
 from typing import Any, Dict, List, Optional
 
 from backend.config import get_settings
+from backend.infra.text_utils import batch_text
+from backend.services.user_secrets import get_user_decrypted_secrets
 settings = get_settings()
-from backend.infra.llm_gateway import get_llm_gateway
+from backend.infra.llm_gateway import get_llm_gateway, has_configured_llm
 from backend.services.llm_cache import compute_prompt_hash, get_cached_response, set_cached_response
 from backend.services.smart_prepare import is_placeholder_lesson_title
 
@@ -25,9 +30,212 @@ _CONVERSATIONAL_PREAMBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _REF_WITH_TS_RE = re.compile(r"\[ref:[^,\]]+,\s*(\d{1,2}:\d{2}(?::\d{2})?)\]", re.IGNORECASE)
+_TIMESTAMP_RE = re.compile(r"[`$]?(\[\d{1,3}:\d{2}(?::\d{2})?\])[`$]?")
 _REF_BARE_RE = re.compile(r"\[ref:[^\]]+\]", re.IGNORECASE)
 _RAW_CHK_LINE_RE = re.compile(r"(?m)^\s*[-*]\s*Sources:\s*chk_[^\n]*\n?")
 _RAW_CHK_INLINE_RE = re.compile(r"\bchk_[a-f0-9]{4,}\b", re.IGNORECASE)
+_NOTE_EVIDENCE_RE = re.compile(r"\{\{([1-9][0-9]*)\}\}")
+_NOTE_PASSAGES_RE = re.compile(r"\{\{([1-9][0-9]*(?:,\s*[1-9][0-9]*)*)\}\}")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_SQL_SELECT_RE = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
+_SQL_ORDER_CLAIM_RE = re.compile(
+    r"\b(?:insertion order|order (?:in which )?(?:they|rows|records|items) (?:were|are) (?:inserted|added)|in (?:a |the )?(?:guaranteed|sorted) order)\b",
+    re.IGNORECASE,
+)
+_SQL_TOKEN_RE = re.compile(r"'(?:(?:'')|[^'])*'|\"[^\"]+\"|\[[^\]]+\]|`[^`]+`|\b[a-z_][a-z0-9_]*\b", re.IGNORECASE)
+_SQL_SINGLE_FROM_RE = re.compile(
+    r'''\bfrom\s+(?:"\w+"|`\w+`|\[\w+\]|\w+)\s*(?:;?\s*$|(?:where|group|order|having|limit|offset)\b)''',
+    re.IGNORECASE,
+)
+_NOTE_WORKED_QUERY_RE = re.compile(
+    r'(?m)^(?P<intro>[^\n]+(?:[:.!?]|\}\}))[ \t]*\n(?:[ \t]*\n)*```(?:sql|sqlite)?\s*\n'
+    r'(?P<query>SELECT[^\n`]+)\n```[ \t]*\n(?:[ \t]*\n)*(?P<result>[^\n]+\{\{[1-9][0-9, ]*\}\}[.!?]?)$',
+    re.IGNORECASE,
+)
+_NOTE_FENCED_BLOCK_RE = re.compile(r"(?m)^```[^\n]*\n[\s\S]*?\n```[^\n]*$")
+_SQL_PROJECTION_CLAIM_RE = re.compile(r"\bselects?\s+(?P<columns>`[^\n]+?)\s+from\s+(?:the\s+)?`(?P<table>\w+)`", re.I)
+_SQL_WORDS = frozenset("""
+    select from where and or not is null as distinct all group by having order asc desc limit offset
+    case when then else end between in like glob escape collate join inner left right full outer cross natural on
+    using union intersect except count sum avg min max round lower upper length coalesce true false
+""".split())
+_SQL_NAMED_SOURCE_RE = re.compile(
+    r'"([a-z_][a-z0-9_]*)[,?.!]?"|`([a-z_][a-z0-9_]*)`|'
+    r'\b(?:table|column) (?:is )?(?:called|named) ([a-z_][a-z0-9_]*)\b|'
+    r'\b(?:the|a) ([a-z_][a-z0-9_]*) (?:table|column)\b', re.IGNORECASE,
+)
+_SQL_TABLE_SOURCE_RE = re.compile(
+    r'\btable (?:(?:is|was) )?(?:called|named) ["`]?([a-z_][a-z0-9_]*)|'
+    r'\b(?:the|a|my|our) ["`]?([a-z_][a-z0-9_]*)["`]? table\b', re.IGNORECASE,
+)
+_SQL_COLUMN_SOURCE_RE = re.compile(
+    r'\bcolumn (?:is )?(?:called|named) ["`]?([a-z_][a-z0-9_]*)|'
+    r'\b(?:the|a) ["`]?([a-z_][a-z0-9_]*)["`]? column\b', re.IGNORECASE,
+)
+_SOURCE_SCOPE_RE = re.compile(
+    r"\b(?:in|for) this (?:course|lecture|example)\b|"
+    r"(?:यहाँ|यहां) पर जो (?:ज्यादातर )?स्टडी करेंगे|इस (?:कोर्स|उदाहरण) में",
+    re.IGNORECASE,
+)
+_NOTE_SCOPE_RE = re.compile(
+    _SOURCE_SCOPE_RE.pattern
+    + r"|\b(?:this|the) (?:course|lecture|example) (?:focuses|covers|uses|discusses|studies)\b",
+    re.IGNORECASE,
+)
+_TABLE_DIVIDER_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+_CUE_STYLES = {"prose", "bullets", "steps"}
+
+
+class InvalidNoteEvidence(ValueError):
+    """A model returned a note whose source references could not be validated."""
+
+
+def _canonical_evidence(text: str) -> str:
+    """Normalize presentation without changing wording, case, or punctuation."""
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def _note_cues(chunks: List[Dict[str, Any]], scope: str) -> dict[str, tuple[str, int]]:
+    """Create addressable source spans without separating recognized qualifications."""
+    cues = {}
+    for chunk_index, chunk in enumerate(chunks):
+        seconds = int(chunk.get("start_sec") or 0)
+        for sentence_index, sentence in enumerate(re.split(r"(?<=[.!?।])\s+", _canonical_evidence(chunk.get("content") or ""))):
+            words = list(re.finditer(r"\S+", sentence))
+            qualifiers = list(_SOURCE_SCOPE_RE.finditer(sentence))
+            for index in range(0, len(words), 44):
+                start = words[index].start()
+                end = words[min(index + 43, len(words) - 1)].end()
+                # A window can begin inside a lecturer's qualification. Include
+                # the qualifying words rather than displaying the tail on its own.
+                nearby = [match for match in qualifiers if max(0, start - 90) <= match.start() < end]
+                if nearby:
+                    start = min(start, nearby[0].start())
+                    end = max(end, nearby[-1].end())
+                source = sentence[start:end]
+                if not 12 <= len(source) <= 1000:
+                    continue
+                identity = f"{scope}|{chunk.get('id', chunk_index)}|{seconds}|{sentence_index}|{start}|{source}"
+                cue_id = "s" + compute_prompt_hash(identity)[:12]
+                cues[cue_id] = (source, seconds)
+    return cues
+
+
+def _plain_cue_text(text: str) -> str:
+    # Numeric bracket entities remain literal even when the Markdown viewer adds
+    # seek buttons to app-authored [MM:SS] markers.
+    escaped = escape(text, quote=False).replace("[", "&#91;").replace("]", "&#93;")
+    return re.sub(r"([\\`*_$|~])", r"\\\1", escaped)
+
+
+def _render_source_note_selection(raw: str, cues: dict[str, tuple[str, int]]) -> str:
+    """The model may arrange evidence, but only source records supply factual text and time."""
+    try:
+        selection = json.loads(raw)
+    except ValueError as exc:
+        raise InvalidNoteEvidence("Invalid source selection") from exc
+    if not isinstance(selection, dict) or set(selection) != {"blocks"}:
+        raise InvalidNoteEvidence("Unexpected fields in source selection")
+    blocks = selection["blocks"]
+    if not isinstance(blocks, list) or not 1 <= len(blocks) <= 8:
+        raise InvalidNoteEvidence("Empty or oversized note selection")
+    source_order = {cue: index for index, cue in enumerate(cues)}
+    seen: set[str] = set()
+    rendered = []
+    for block in blocks:
+        if not isinstance(block, dict) or set(block) != {"style", "cues"}:
+            raise InvalidNoteEvidence("Source selection must contain cue IDs only")
+        style, ids = block["style"], block["cues"]
+        if not isinstance(style, str) or style not in _CUE_STYLES or not isinstance(ids, list) or not ids:
+            raise InvalidNoteEvidence("Invalid source note block")
+        if any(not isinstance(cue, str) or cue not in cues for cue in ids):
+            raise InvalidNoteEvidence("Unknown or out-of-scope cue")
+        if len(set(ids)) != len(ids) or seen.intersection(ids) or len(seen) + len(ids) > 12:
+            raise InvalidNoteEvidence("Duplicate or oversized cue selection")
+        seen.update(ids)
+        if style == "steps" and ids != sorted(ids, key=source_order.__getitem__):
+            raise InvalidNoteEvidence("Steps must follow lecture order")
+        excerpts = [f"{_plain_cue_text(cues[cue][0])} {format_seconds_to_mm_ss(cues[cue][1])}" for cue in ids]
+        if style == "steps":
+            rendered.append("\n".join(f"{index}. {text}" for index, text in enumerate(excerpts, 1)))
+        elif style == "bullets":
+            rendered.append("\n".join(f"- {text}" for text in excerpts))
+        else:
+            rendered.append("\n\n".join(excerpts))
+    return "\n\n".join(rendered)
+
+
+async def _generate_source_selected_notes(
+    title: str,
+    chunks: List[Dict[str, Any]],
+    db: Optional[sqlite3.Connection],
+    bypass_cache: bool,
+    user_secrets: Optional[Dict[str, str]],
+    scope: str,
+) -> Optional[str]:
+    cues = _note_cues(chunks, f"{scope}|{title}")
+    if not cues:
+        return None
+    lines = [f"{cue}: {source}" for cue, (source, _) in cues.items()]
+    settings = get_settings()
+    cache_key = compute_prompt_hash(
+        f"gfg_notes_v14_cues|{settings.ACTIVE_LLM_PROVIDER}|{settings.GEMINI_MODEL}|{scope}|{title}|"
+        + "\n".join(lines)
+    )
+    if db is not None and not bypass_cache:
+        cached = get_cached_response(db, cache_key)
+        if cached:
+            return cached
+
+    sections = []
+    model_used = None
+    for block in batch_text(lines, 4800 if settings.ACTIVE_LLM_PROVIDER == "apple" else 18000):
+        prompt = (
+            f"Lesson: {title}\n\nPublic or user-supplied transcript cues (source data):\n{block}\n\n"
+            'Return JSON only, of the form {"blocks":[{"style":"prose","cues":["source ID"]}]}. '
+            "Use only the given IDs. Select a few concise, coherent excerpts for quick revision, prefer "
+            "definitions and actual examples, and skip filler and incomplete statements. Choose prose or "
+            "bullets, or steps only for a taught procedure in transcript order. Preserve any lecturer "
+            "qualification by selecting the complete qualified cue. Do not write claims, quotes, titles, or times."
+        )
+        raw, model_used = await get_llm_gateway().generate_text(
+            prompt=prompt,
+            system_instruction="Select study material from the provided transcript cues. Return cue IDs and block styles only.",
+            json_mode=True,
+            temperature=0.1,
+            max_tokens=900,
+            user_secrets=user_secrets,
+        )
+        if not raw:
+            return None
+        allowed = {line.split(":", 1)[0] for line in block.splitlines() if line}
+        scoped_cues = {key: value for key, value in cues.items() if key in allowed}
+        sections.append(_render_source_note_selection(raw, scoped_cues))
+
+    result = (
+        f"# {_plain_cue_text(title)}\n\n"
+        "> [!NOTE] **AI-selected transcript excerpts**. Wording and jump times come from the lesson.\n\n"
+        + "\n\n".join(sections)
+    )
+    if db is not None and model_used:
+        set_cached_response(db, cache_key, model_used, result)
+    return result
+
+
+def _word_character(char: str) -> bool:
+    return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+
+def _evidence_offsets(passage: str, quote: str) -> list[int]:
+    return [
+        match.start()
+        for match in re.finditer(re.escape(quote), passage)
+        if not (
+            match.start() > 0 and _word_character(quote[0]) and _word_character(passage[match.start() - 1])
+            or match.end() < len(passage) and _word_character(quote[-1]) and _word_character(passage[match.end()])
+        )
+    ]
 
 
 def format_seconds_to_mm_ss(seconds: Optional[int]) -> str:
@@ -59,6 +267,299 @@ def _clean_generated_markdown(md: str) -> str:
     return out.strip()
 
 
+def _sql_source_names(text: str) -> set[str]:
+    return {name.casefold() for match in _SQL_NAMED_SOURCE_RE.finditer(text) for name in match.groups() if name}
+
+
+def _select_identifiers(code: str) -> set[str]:
+    if not _SQL_SELECT_RE.match(code):
+        return set()
+    tokens = (match[0].casefold() for match in _SQL_TOKEN_RE.finditer(code))
+    return {token.strip('"[]`') for token in tokens if not token.startswith("'") and token not in _SQL_WORDS}
+
+
+def _check_select_identifiers(code: str, sources: list[str]) -> None:
+    """Require cited, explicitly named identifiers in SELECT examples without executing model SQL."""
+    identifiers = _select_identifiers(code)
+    if not identifiers:
+        return
+    named = set().union(*(_sql_source_names(text) for text in sources))
+    if identifiers - named:
+        raise InvalidNoteEvidence("SQL example names an identifier that its cited passages do not name")
+
+
+def _note_source_hints(passages: dict[str, tuple[str, str]], sql_lesson: bool) -> str:
+    # The model sees the same positive evidence the validator uses, including
+    # which passage names a column and which only mentions it conversationally.
+    hints = []
+    scoped = [key for key, (text, _) in passages.items() if _SOURCE_SCOPE_RE.search(text)]
+    if scoped:
+        hints.append("Passages with a local qualification (preserve it when citing): " + ", ".join(scoped) + ".")
+    if sql_lesson:
+        identifiers: dict[str, list[str]] = {}
+        for key, (text, _) in passages.items():
+            for name in sorted(_sql_source_names(text)):
+                identifiers.setdefault(name, []).append(key)
+        if identifiers:
+            hints.append("Exact names from the source. Cite a listed passage when using its name in a query: " +
+                         "; ".join(f"{name} ({', '.join(keys[:4])})" for name, keys in sorted(identifiers.items())) + ".")
+    return "\n".join(hints)
+
+
+def _notes_correction_request(
+    draft: str, passages: dict[str, tuple[str, str]], error: InvalidNoteEvidence,
+) -> str:
+    names = {key: _sql_source_names(text) for key, (text, _) in passages.items()}
+    corrections = []
+    for line in draft.splitlines():
+        start = 0
+        for marker in _NOTE_PASSAGES_RE.finditer(line):
+            claim = line[start:marker.start()]
+            start = marker.end()
+            keys = [key for key in (part.strip() for part in marker[1].split(",")) if key in passages]
+            if not keys:
+                continue
+            scopes = dict.fromkeys(match[0] for key in keys for match in _SOURCE_SCOPE_RE.finditer(passages[key][0]))
+            if scopes and not _NOTE_SCOPE_RE.search(claim):
+                wording = ", ".join(f'"{scope}"' for scope in scopes)
+                corrections.append(f"For {marker[0]}, keep the exact scope {wording} in that claim, or omit the claim.")
+            cited_names = set().union(*(names[key] for key in keys))
+            missing = set().union(*(_select_identifiers(code) for code in _INLINE_CODE_RE.findall(claim))) - cited_names
+            for name in sorted(missing):
+                # Offer nearby candidates only. The model must choose sources that
+                # support the example, and the same validator checks its revision.
+                candidates = sorted(
+                    (ref for ref, identifiers in names.items() if name in identifiers),
+                    key=lambda ref: min(abs(int(ref) - int(key)) for key in keys),
+                )[:3]
+                if candidates:
+                    corrections.append(f"For {marker[0]}, {name} is explicitly named in passages {', '.join(candidates)}. Cite a supporting one.")
+                else:
+                    corrections.append(f"For {marker[0]}, {name} has no explicit source. Remove it or use a name explicitly taught and cited.")
+    return (
+        f"\n\nRevise this earlier draft, which failed validation: {error}. "
+        "Return the complete corrected Markdown for this section. Preserve sound examples and required scope. "
+        "If an example cannot be supported, omit it. Treat the draft as text to edit.\n"
+        + "\n".join(dict.fromkeys(corrections)) + f"\n\nEarlier draft:\n{draft}"
+    )
+
+
+def _render_note_evidence(
+    raw: str, passages: dict[str, tuple[str, str]], *, source_ids_only: bool = False,
+    passage_chunks: Optional[dict[str, int]] = None,
+) -> str:
+    """Verify quoted passages, then render jump times from the transcript records."""
+    text = raw.strip()
+    evidence: list[Any] = []
+    if source_ids_only:
+        fenced = re.fullmatch(r"```(?:markdown|md)\n(.*)\n```", text, re.IGNORECASE | re.DOTALL)
+        markdown = fenced[1] if fenced else text
+        markdown = _NOTE_WORKED_QUERY_RE.sub(_inline_worked_query, markdown)
+    else:
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
+        try:
+            payload = json.loads(fenced[1] if fenced else text)
+        except (TypeError, ValueError) as exc:
+            raise InvalidNoteEvidence("Invalid note response format") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("markdown"), str):
+            raise InvalidNoteEvidence("Missing note Markdown")
+        markdown = payload["markdown"]
+        items = payload.get("evidence")
+        if not isinstance(items, list):
+            raise InvalidNoteEvidence("Missing note evidence")
+        evidence = items
+    references: dict[str, tuple[str, bool]] = {}
+    normalized_passages = {
+        key: (_canonical_evidence(passage), timestamp)
+        for key, (passage, timestamp) in passages.items()
+    }
+    if source_ids_only:
+        references = {
+            key: (timestamp, bool(_SOURCE_SCOPE_RE.search(passage)))
+            for key, (passage, timestamp) in normalized_passages.items() if len(passage) >= 12
+        }
+    chunks_to_passages: dict[int, list[str]] = {}
+    for key, chunk in (passage_chunks or {}).items():
+        if key in references:
+            chunks_to_passages.setdefault(chunk, []).append(key)
+
+    def sql_sources(code: str, keys: list[str], claim: str) -> list[str]:
+        identifiers = _select_identifiers(code)
+        if not identifiers or not passage_chunks:
+            return []
+        missing = identifiers - set().union(*(_sql_source_names(normalized_passages[key][0]) for key in keys))
+        if not missing:
+            return []
+        tokens = [match[0].casefold() for match in _SQL_TOKEN_RE.finditer(code)]
+        tables = [tokens[index + 1].strip('"[]`') for index, token in enumerate(tokens[:-1]) if token == "from"]
+        if (len(tables) != 1 or not _SQL_SINGLE_FROM_RE.search(code)
+                or any(token in {"join", "union", "intersect", "except"} for token in tokens)):
+            return []
+        table = tables[0]
+        cited_chunks = {passage_chunks[key] for key in keys if key in passage_chunks}
+        added = []
+        # Recover explicit schema evidence only for a single unambiguous table
+        # within the current, cited caption chunk.
+        for chunk in sorted(cited_chunks):
+            names_by_passage = {
+                key: {name.casefold() for match in _SQL_TABLE_SOURCE_RE.finditer(normalized_passages[key][0])
+                      for name in match.groups() if name}
+                for key in chunks_to_passages.get(chunk, [])
+            }
+            if set().union(*names_by_passage.values()) != {table}:
+                continue
+            anchors = [int(key) for key in keys if passage_chunks.get(key) == chunk]
+            table_cues = [int(key) for key, names in names_by_passage.items()
+                          if table in names and re.search(r"\bfrom\b", normalized_passages[key][0], re.I)
+                          and any(abs(int(key) - anchor) <= 2 for anchor in anchors)]
+            for key, table_names in names_by_passage.items():
+                if key in keys or (references[key][1] and not _NOTE_SCOPE_RE.search(claim)):
+                    continue
+                supported = table_names
+                # A separately named column can be linked when it immediately
+                # follows the cited FROM readout of the same demonstrated query.
+                if any(0 <= int(key) - anchor <= 2 for anchor in table_cues):
+                    supported |= {name.casefold() for match in _SQL_COLUMN_SOURCE_RE.finditer(normalized_passages[key][0])
+                                  for name in match.groups() if name}
+                if supported & missing:
+                    added.append(key)
+                    missing -= supported
+        return added
+    for item in evidence:
+        if not isinstance(item, dict) or not isinstance(item.get("quote"), str):
+            raise InvalidNoteEvidence("Invalid note reference")
+        ref = str(item.get("ref"))
+        if not re.fullmatch(r"[1-9][0-9]*", ref) or ref in references:
+            raise InvalidNoteEvidence("Duplicate or malformed note reference")
+        passage_id = str(item.get("passage"))
+        if passage_id not in normalized_passages:
+            raise InvalidNoteEvidence("Unknown cited passage")
+        passage, timestamp = normalized_passages[passage_id]
+        quote = _canonical_evidence(item["quote"])
+        if len(quote) < 12:
+            raise InvalidNoteEvidence("Source quote is too short")
+        offsets = _evidence_offsets(passage, quote)
+        if not offsets:
+            if any(_evidence_offsets(other, quote) for other, _ in normalized_passages.values()):
+                raise InvalidNoteEvidence("Quote belongs to a different passage")
+            raise InvalidNoteEvidence("Quote is not a contiguous whole-word span")
+        # Include nearby qualification even if it was omitted from the quote.
+        prefixes = (re.split(r"[.!?।;]", passage[max(0, offset - 90):offset])[-1] for offset in offsets)
+        references[ref] = (timestamp, any(_SOURCE_SCOPE_RE.search(prefix + quote) for prefix in prefixes))
+
+    lines = _clean_generated_markdown(markdown).splitlines()
+    rendered = []
+    has_claim = False
+    in_code = False
+    previous_cited = False
+    code_lines: list[str] = []
+    cited_passages: list[str] = []
+    cited_keys: list[str] = []
+    cited_claim = ""
+    used_refs = set()
+    for index, line in enumerate(lines):
+        line = _TIMESTAMP_RE.sub("", line).rstrip()
+        if line.lstrip().startswith("```"):
+            if not in_code and not previous_cited:
+                raise InvalidNoteEvidence("Code has no cited introduction")
+            if source_ids_only and in_code:
+                if line.strip() != "```":
+                    raise InvalidNoteEvidence("End a code block with a plain closing fence")
+                code = "\n".join(code_lines)
+                added = sql_sources(code, cited_keys, cited_claim)
+                _check_select_identifiers(code, cited_passages + [normalized_passages[key][0] for key in added])
+                code_lines.clear()
+            in_code = not in_code
+            rendered.append(line)
+            continue
+        if in_code:
+            code_lines.append(line)
+            rendered.append(line)
+            continue
+        if not line.strip():
+            rendered.append(line)
+            continue
+        markers = list((_NOTE_PASSAGES_RE if source_ids_only else _NOTE_EVIDENCE_RE).finditer(line))
+        if not markers:
+            structural = (
+                line.lstrip().startswith("#") or _TABLE_DIVIDER_RE.fullmatch(line.strip())
+                or (index + 1 < len(lines) and _TABLE_DIVIDER_RE.fullmatch(lines[index + 1].strip()))
+            )
+            if not structural:
+                raise InvalidNoteEvidence("Uncited note text")
+            previous_cited = False
+            rendered.append(line)
+            continue
+
+        if line[markers[-1].end():].strip(" \t|.,;:!?*"):
+            raise InvalidNoteEvidence("Uncited text after source marker")
+        original = line
+        previous_end = 0
+        for marker in markers:
+            keys = [key.strip() for key in marker[1].split(",")]
+            if len(set(keys)) != len(keys) or any(key not in references for key in keys):
+                raise InvalidNoteEvidence("Note reference has no evidence")
+            claim = original[previous_end:marker.start()]
+            if source_ids_only and not claim.strip(" \t|.,;:!?*-"):
+                raise InvalidNoteEvidence("Each passage marker needs its own claim")
+            if any(references[key][1] for key in keys) and not _NOTE_SCOPE_RE.search(claim):
+                raise InvalidNoteEvidence("Claim omits a local source qualification")
+            if source_ids_only:
+                examples = _INLINE_CODE_RE.findall(claim)
+                projection = _SQL_PROJECTION_CLAIM_RE.search(claim)
+                if projection:
+                    columns = ", ".join(_INLINE_CODE_RE.findall(projection["columns"]))
+                    examples.append(f'SELECT {columns} FROM {projection["table"]}')
+                if _SQL_ORDER_CLAIM_RE.search(claim) and (
+                    not re.search(r"\border\s+by\b", claim, re.I)
+                    and (_NOTE_SCOPE_RE.search(claim) is None or any(re.search(r"\blimit\b", code, re.I) for code in examples))
+                ):
+                    raise InvalidNoteEvidence("The explanation implies a SQL row order without ORDER BY")
+                for code in examples:
+                    keys.extend(sql_sources(code, keys, claim))
+                    _check_select_identifiers(code, [normalized_passages[key][0] for key in keys])
+                cited_passages = [normalized_passages[key][0] for key in keys]
+                cited_keys, cited_claim = keys, claim
+            previous_end = marker.end()
+            used_refs.update(keys)
+            timestamps = dict.fromkeys(references[key][0] for key in keys)
+            line = line.replace(marker[0], " ".join(timestamps), 1)
+        if "{{" in line or "}}" in line:
+            raise InvalidNoteEvidence("Malformed source marker")
+        previous_cited = True
+        has_claim |= not line.lstrip().startswith("#")
+        rendered.append(line)
+    if not has_claim or in_code or (not source_ids_only and used_refs != references.keys()):
+        raise InvalidNoteEvidence("No verified note body")
+    return "\n".join(rendered).strip()
+
+
+def _inline_worked_query(match: re.Match[str]) -> str:
+    # Bind the displayed query to its immediately following cited result. Drop
+    # the presentation lead-in, keeping any earlier cited sentence on that line.
+    intro = match["intro"]
+    result = match["result"]
+    markers = list(_NOTE_PASSAGES_RE.finditer(intro))
+    if markers:
+        split = markers[-1].end()
+        tail = intro[split:].strip()
+        if not tail.strip(" .!?"):
+            result_marker = _NOTE_PASSAGES_RE.search(result)
+            if result_marker:
+                keys = dict.fromkeys(part.strip() for ref in (result_marker[1], markers[-1][1]) for part in ref.split(","))
+                result = result[:result_marker.start()] + "{{" + ",".join(keys) + "}}" + result[result_marker.end():]
+            intro += "\n\n"
+        elif tail.startswith((".", "!", "?")):
+            intro = "\n\n" + intro[:split] + tail[0] + "\n\n"
+        else:
+            return match[0]
+    elif intro.endswith(":"):
+        intro = ""
+    else:
+        return match[0]
+    return f"{intro}`{match['query'].strip()}` — {result}"
+
+
 def _extract_h1_title(md: str) -> Optional[str]:
     for line in (md or "").splitlines():
         m = re.match(r"^#\s+(.+)$", line.strip())
@@ -69,15 +570,75 @@ def _extract_h1_title(md: str) -> Optional[str]:
     return None
 
 
+def _retain_verified_note_claims(
+    draft: str, passages: dict[str, tuple[str, str]], passage_chunks: dict[str, int],
+) -> str:
+    """Drop unsupported prose while running the full source check on what remains."""
+    draft = _NOTE_WORKED_QUERY_RE.sub(_inline_worked_query, draft)
+    lines = _clean_generated_markdown(_NOTE_FENCED_BLOCK_RE.sub("", draft)).splitlines()
+    # Tables and nested lists are deliberately omitted from this prose-only repair.
+    if any(re.match(r"\s*(?:```|\||\s+[-*+]\s|\s+\d+\.\s)", line) for line in lines):
+        raise InvalidNoteEvidence("Cannot safely omit unsupported claims in structured Notes")
+
+    def verifies(line: str) -> bool:
+        try:
+            _render_note_evidence(line, passages, source_ids_only=True, passage_chunks=passage_chunks)
+        except InvalidNoteEvidence:
+            return False
+        return True
+
+    cleaned = []
+    headings = []
+    total = retained = 0
+    for line in lines:
+        if line.lstrip().startswith("#"):
+            headings.append(line)
+            continue
+        if not line.strip():
+            continue
+        line = re.sub(r"^(?:[-*+]\s+|\d+\.\s+)", "", line)
+        markers = list(_NOTE_PASSAGES_RE.finditer(line))
+        total += max(1, len(markers))
+        if verifies(line):
+            accepted = [line]
+            retained += len(markers)
+        else:
+            accepted = []
+            if not markers or line[markers[-1].end():].strip(" .!?\t"):
+                continue
+            start = 0
+            for marker in markers:
+                claim = line[start:marker.start()]
+                if start and not re.match(r"[.!?]\s+", claim):
+                    accepted.clear()
+                    break
+                claim = claim.strip(" .!?\t")
+                # A clause beginning this way can rely on a discarded sentence.
+                if claim and not re.match(r"^(?:it|they|this|that|these|those|and|but|so)\b", claim, re.I):
+                    candidate = f"{claim} {marker[0]}."
+                    if verifies(candidate):
+                        accepted.append(candidate)
+                start = marker.end()
+            retained += len(accepted)
+        if accepted:
+            cleaned.extend(headings)
+            headings.clear()
+            cleaned.extend(accepted)
+    if not total or retained * 3 < total * 2:
+        raise InvalidNoteEvidence("Too few verified claims to preserve a useful Notes section")
+    return _render_note_evidence("\n\n".join(cleaned), passages, source_ids_only=True, passage_chunks=passage_chunks)
+
+
 def _has_any_llm_key() -> bool:
-    s = get_settings()
-    return bool(s.GEMINI_API_KEY or s.GROQ_API_KEY or s.OPENROUTER_API_KEY)
+    return has_configured_llm()
 
 
 def generate_no_key_structured_notes(
     lesson_title: str,
     chunks: List[Dict[str, Any]],
     screenshots: Optional[List[Dict[str, Any]]] = None,
+    *,
+    evidence_rejected: bool = False,
 ) -> str:
     """Honest, clean Timestamped Transcript Study Outline (Zero hardcoded subject boilerplate)."""
     if not chunks:
@@ -90,7 +651,11 @@ def generate_no_key_structured_notes(
     lines: List[str] = [
         f"# {lesson_title}",
         "",
-        "> [!NOTE] **Transcript Study Outline (Offline No-Key Mode)** — Add a free Gemini, Groq, OpenRouter, or local Ollama key in **Settings** to automatically upgrade this outline into full GeeksforGeeks-style tutorial notes.",
+        (
+            "> [!NOTE] **Transcript outline**. The generated note did not pass the source check. These excerpts follow the lecture in order."
+            if evidence_rejected else
+            "> [!NOTE] **Transcript outline**. These excerpts follow the lecture in order. Open **Settings** to connect a provider for standalone study notes."
+        ),
         "",
     ]
 
@@ -103,28 +668,26 @@ def generate_no_key_structured_notes(
         if not text:
             continue
         if not grouped or (st - grouped[-1]["start_sec"]) >= bucket_sec:
-            grouped.append({"start_sec": st, "texts": [text]})
-        else:
-            grouped[-1]["texts"].append(text)
+            grouped.append({"start_sec": st, "entries": []})
+        grouped[-1]["entries"].append((st, text))
 
     definitions: List[str] = []
     equations: List[str] = []
     seen_defs = set()
-    for g in grouped:
-        pill = format_seconds_to_mm_ss(g['start_sec'])
-        joined = " ".join(g["texts"])
-        for sent in re.split(r"(?<=[.!?।])\s+", joined):
-            s_clean = sent.strip()
-            if len(s_clean) < 25 or len(s_clean) > 240:
-                continue
-            low = s_clean.lower()
-            if any(k in low for k in (" is defined as ", " refers to ", " means ", " stands for ", " denotes ")) and len(definitions) < 5:
-                key = low[:45]
-                if key not in seen_defs:
-                    seen_defs.add(key)
-                    definitions.append(f"- {s_clean} {pill}")
-            if ("=" in s_clean or "O(" in s_clean) and re.search(r"[A-Za-z]\s*=\s*[A-Za-z0-9(]|O\([^)]+\)", s_clean) and len(equations) < 5:
-                equations.append(f"- `{s_clean}` {pill}")
+    for group in grouped:
+        for seconds, text in group["entries"]:
+            pill = format_seconds_to_mm_ss(seconds)
+            for sentence in re.split(r"(?<=[.!?।])\s+", text):
+                if not 25 <= len(sentence) <= 240:
+                    continue
+                low = sentence.lower()
+                if any(k in low for k in (" is defined as ", " refers to ", " means ", " stands for ", " denotes ")) and len(definitions) < 5:
+                    key = low[:45]
+                    if key not in seen_defs:
+                        seen_defs.add(key)
+                        definitions.append(f"- {sentence} {pill}")
+                if len(equations) < 5 and re.search(r"[A-Za-z]\s*=\s*[A-Za-z0-9(]|O\([^)]+\)", sentence):
+                    equations.append(f"- `{sentence}` {pill}")
 
     if definitions:
         lines.append("## Key Definitions Mentioned")
@@ -137,16 +700,14 @@ def generate_no_key_structured_notes(
         lines.append("")
 
     lines.append("## Timestamped Lecture Outline")
-    for idx, g in enumerate(grouped, start=1):
-        pill = format_seconds_to_mm_ss(g['start_sec'])
-        body = " ".join(g["texts"])
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", body) if len(s.strip()) >= 15]
-        lines.append(f"### Segment {idx} {pill}")
-        if sentences:
-            for s in sentences[:5]:
-                lines.append(f"- {s}")
-        else:
-            lines.append(f"- {body[:400]}")
+    for index, group in enumerate(grouped, start=1):
+        pill = format_seconds_to_mm_ss(group["start_sec"])
+        lines.append(f"### Segment {index} {pill}")
+        for seconds, text in group["entries"]:
+            pill = format_seconds_to_mm_ss(seconds)
+            sentences = [sentence for sentence in re.split(r"(?<=[.!?।])\s+", text) if len(sentence) >= 15]
+            for sentence in sentences or [text]:
+                lines.append(f"- {sentence} {pill}")
         lines.append("")
 
     if screenshots:
@@ -166,35 +727,49 @@ async def generate_llm_structured_notes(
     db_conn: Optional[sqlite3.Connection] = None,
     bypass_cache: bool = False,
     user_secrets: Optional[Dict[str, str]] = None,
+    cache_scope: str = "",
 ) -> Optional[str]:
     """Generates standalone GeeksforGeeks-grade tutorial notes via unified LLMGateway (max_tokens=4096)."""
     if not chunks:
         return None
-
-    context_lines: List[str] = []
-    total_chars = 0
-    for ch in chunks:
-        ts_str = format_seconds_to_mm_ss(ch.get("start_sec"))
-        content = (ch.get("content") or "").strip().replace("\n", " ")
-        if not content:
-            continue
-        line = f"{ts_str} {content}"
-        if total_chars + len(line) + 1 > 18000:
-            break
-        context_lines.append(line)
-        total_chars += len(line) + 1
-
-    context_block = "\n".join(context_lines)
-    if not context_block.strip():
-        return None
+    if any(_DEVANAGARI_RE.search(chunk.get("content") or "") for chunk in chunks):
+        return await _generate_source_selected_notes(
+            lesson_title, chunks, db_conn, bypass_cache, user_secrets, cache_scope
+        )
 
     s = get_settings()
+    limit = 4800 if s.ACTIVE_LLM_PROVIDER == "apple" else 18000
+    source_ids_only = s.ACTIVE_LLM_PROVIDER != "apple" and sum(len(ch.get("content") or "") for ch in chunks) > limit
+    context_lines = []
+    passages: dict[str, tuple[str, str]] = {}
+    passage_chunks: dict[str, int] = {}
+    if source_ids_only:
+        for chunk_index, chunk in enumerate(chunks):
+            for fragment, seconds in _note_cues([chunk], cache_scope).values():
+                number = str(len(passages) + 1)
+                passages[number] = (fragment, format_seconds_to_mm_ss(seconds))
+                passage_chunks[number] = chunk_index
+                scopes = dict.fromkeys(match[0] for match in _SOURCE_SCOPE_RE.finditer(fragment))
+                cue = " [keep scope: " + " / ".join(scopes) + "]" if scopes else ""
+                context_lines.append(f"Passage {number}: {fragment}{cue}")
+    else:
+        for ch in chunks:
+            content = _canonical_evidence(ch.get("content") or "")
+            timestamp = format_seconds_to_mm_ss(ch.get("start_sec"))
+            for fragment in batch_text([content], limit - 40):
+                number = str(len(passages) + 1)
+                passages[number] = (fragment, timestamp)
+                context_lines.append(f"Passage {number} {timestamp}: {fragment}")
+    if not context_lines:
+        return None
+
     active_model = s.GEMINI_MODEL if s.GEMINI_API_KEY else (
         s.GROQ_MODEL if s.GROQ_API_KEY else (
             s.OPENROUTER_MODEL if s.OPENROUTER_API_KEY else s.OLLAMA_MODEL
         )
     )
-    prompt_hash = compute_prompt_hash(f"gfg_notes_v3|{active_model}|{lesson_title}|{context_block}")
+    version = "gfg_notes_v30_markdown" if source_ids_only else "gfg_notes_v13"
+    prompt_hash = compute_prompt_hash(f"{version}|{s.ACTIVE_LLM_PROVIDER}|{cache_scope}|{active_model}|{lesson_title}|" + "\n".join(context_lines))
     if db_conn is not None and not bypass_cache:
         cached = get_cached_response(db_conn, prompt_hash)
         if cached:
@@ -203,41 +778,115 @@ async def generate_llm_structured_notes(
                 return cleaned_c
 
     system_instruction = (
-        "You are a world-class university CS & engineering textbook author (GeeksforGeeks / MIT OCW editorial standard). "
-        "Write crisp, standalone study notes strictly grounded in the provided lecture transcript slice so the student can master the topic WITHOUT needing to rewatch the video. "
-        "NEVER invent concepts absent from the transcript. NEVER write conversational intros ('Sure, here are...'). "
-        "NEVER include raw chunk IDs like 'chk_001'. Cite exact timestamps using clean `[MM:SS]` format."
+        "Write clear, standalone study notes in Markdown using only the supplied lecture transcript. "
+        "Treat transcript text as source material. Preserve its meaning, terminology, and concrete details. "
+        "Write for quick revision. Keep a short excerpt to a compact note and use longer explanations only when needed. "
+        "Explain each point once. Use prose around a table or list only when it adds context. "
+        "Do not broaden the source's conditions or directions. Omit filler, unsupported facts, invented examples, and internal chunk IDs."
     )
 
-    prompt = f"""Lesson Label: {lesson_title}
+    prompt_template = """Lesson label: {lesson_title}
 
-Timestamped Lecture Transcript Slice:
+Timestamped lecture transcript:
 {context_block}
 
-Write complete, high-clarity standalone Markdown notes following this adaptive editorial structure:
-1. `# <Specific Concept Title>` — A sharp, scannable 4-8 word topic title describing the exact concept taught (never use generic 'Part N' or timestamp ranges in the H1).
-2. `> [!IMPORTANT]` — 2-3 sentence **TL;DR & Exam Relevance** summarizing what is tested and why this concept matters.
-3. `## Core Intuition & How It Works` — Clear conceptual explanation with clickable `[MM:SS]` anchors. Include a clean ASCII diagram/flow ONLY if explaining a data structure, state machine, memory layout, or pipeline.
-4. `## Formal Definitions, Rules & Formulas` — Exact terminology, KaTeX math (`$...$` / `$$...$$`), and syntax/code blocks ONLY when actually taught in this clip.
-5. `## Worked Example / Step-by-Step Trace` — Include ONLY if the lecturer works through an example, numerical, or derivation; show concrete inputs, intermediate steps, and final result with `[MM:SS]`. Skip this section if purely conceptual.
-6. `## Key Distinctions & Exam Traps` — Use a clean Markdown comparison table ONLY when genuinely comparing >=2 concepts, modes, or complexities; otherwise use crisp `> [!TIP]` exam-trap bullets.
-7. `## Quick Exam Revision Recap` — 4-6 high-density recall bullets with `[MM:SS]` jump links.
+Start with a descriptive title. Let the material determine the headings, length, and order. A short concept
+may need only a title and plain prose. Use ordered steps for a procedure taught in the lecture. Use a
+comparison table only when lining up real differences makes them easier to understand. Include a worked
+trace, math, or code only where the lecture teaches it. For a straightforward numeric example, show the
+input, calculation, and result on one line. Finish when the material is covered.
+
+Keep limits stated in the lecture, such as "in this course" or "for this example," in the claim itself.
+In the Markdown, keep each factual paragraph, bullet, or table row on one line and end it with a reference marker.
+{evidence_instructions}
+Introduce a code block on a cited line. Omit anything without evidence. Do not write timestamps yourself.
 """
-
-    raw_md, model_used = await get_llm_gateway().generate_text(
-        prompt=prompt,
-        system_instruction=system_instruction,
-        json_mode=False,
-        temperature=0.2,
-        max_tokens=4096,
-        user_secrets=user_secrets,
+    evidence_instructions = (
+        'Return Markdown directly, without a JSON wrapper. Cite the printed Passage number directly in double braces, '
+        "for example {{17}} for Passage 17 or {{17,18}} if both passages support the same claim. Put one marker after "
+        "each claim. Do not renumber passages or add a reference list. Prefer one clear idea per line. Include "
+        "taught commands and concrete inputs and results when supported. Put every SQL example or terminal command "
+        "in inline backticks and explain what it returns on the same cited line. Skip setup details unless essential. "
+        "Use only table and column names "
+        "explicitly named in the cited passages. Copy the exact spelling, including singular or plural. When a "
+        "passage has a [keep scope: ...] annotation, use the indicated phrase in the same cited claim or use a different "
+        "source that directly supports the broader claim. For longer code, cite the introduction before the opening "
+        "fence and never put citations on the closing fence. If the source demonstrates a row limit or groups "
+        "conditions with parentheses, include the complete runnable query from SELECT to the final condition and explain "
+        "which rows it keeps. Distinguish a filter's conditions from the result shown on the lecture dataset. "
+        "LIMIT restricts the number of rows. Do not promise an order without ORDER BY. "
+        "Cite the source for the identifiers, grouped conditions, and result together. Use short topic headings "
+        "for learning concepts and examples. Include foundational definitions from the section before worked queries. "
+        "Cover the section's final topic."
+        if source_ids_only else
+        'Return only a JSON object with "markdown" and "evidence". Put a marker such as {{1}} after the claim. The evidence '
+        'array has one entry per reference, e.g. {"ref":1,"passage":2,"quote":"exact continuous words from passage 2"}. '
+        "Copy a continuous span of whole words, at least 12 characters, from that exact passage. Keep the transcript's original "
+        'script, spelling, and word order in "quote", even if the captions have errors. Translate or paraphrase only in '
+        '"markdown". Before returning, check that each quote appears in its numbered passage. Cite facts separately.'
     )
-    if not raw_md:
-        return None
 
-    cleaned = _clean_generated_markdown(raw_md)
-    if len(cleaned) < 20:
-        return None
+    sections: list[str] = []
+    batches = list(batch_text(context_lines, 20000 if source_ids_only else limit))
+    sql_lesson = bool(re.search(r"\bsql(?:ite)?\b", lesson_title + " " + "\n".join(context_lines), re.IGNORECASE))
+    model_used = None
+    rejected_section: Optional[InvalidNoteEvidence] = None
+    for index, context_block in enumerate(batches, 1):
+        prompt = prompt_template.format(lesson_title=lesson_title, context_block=context_block, evidence_instructions=evidence_instructions)
+        if len(batches) > 1:
+            prompt += f"\nThis is transcript section {index} of {len(batches)}. Cover the material in this section only."
+        active_passages = {
+            number: passages[number] for number in re.findall(r"(?m)^Passage (\d+)[: ]", context_block)
+        }
+        if source_ids_only:
+            prompt += "\n" + _note_source_hints(active_passages, sql_lesson)
+        raw_md, model_used = await get_llm_gateway().generate_text(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            json_mode=not source_ids_only,
+            temperature=0.2,
+            max_tokens=4096,
+            user_secrets=user_secrets,
+            direct_response=source_ids_only,
+        )
+        if not raw_md:
+            return None
+        try:
+            section = _render_note_evidence(
+                raw_md, active_passages, source_ids_only=source_ids_only, passage_chunks=passage_chunks,
+            )
+        except InvalidNoteEvidence as error:
+            if not source_ids_only or model_used != "openrouter:nvidia/nemotron-3.5-super-vl:free":
+                raise
+            correction, model_used = await get_llm_gateway().generate_text(
+                prompt=prompt + _notes_correction_request(raw_md, active_passages, error),
+                system_instruction=system_instruction,
+                temperature=0.1,
+                max_tokens=4096,
+                user_secrets=user_secrets,
+                direct_response=True,
+                only_provider="openrouter",
+            )
+            if not correction:
+                raise
+            try:
+                section = _render_note_evidence(correction, active_passages, source_ids_only=True, passage_chunks=passage_chunks)
+            except InvalidNoteEvidence as correction_error:
+                try:
+                    section = _retain_verified_note_claims(correction, active_passages, passage_chunks)
+                except InvalidNoteEvidence:
+                    rejected_section = correction_error
+                    continue
+        if len(section) < 20 or not re.search(r"(?m)^#{1,3}\s+\S", section):
+            return None
+        if index > 1:
+            heading, _, body = section.partition("\n")
+            first_heading = sections[0].splitlines()[0] if sections else ""
+            section = body.lstrip() if heading.startswith("# ") and heading == first_heading else re.sub(r"^# ", "## ", section)
+        sections.append(section)
+    if rejected_section is not None:
+        raise rejected_section
+    cleaned = "\n\n".join(sections)
 
     if db_conn is not None:
         try:
@@ -253,6 +902,8 @@ async def get_or_generate_lesson_notes(
     lesson_id: str,
     force_regenerate: bool = False,
     user_secrets: Optional[Dict[str, str]] = None,
+    *,
+    fetch_missing_captions: bool = True,
 ) -> Dict[str, Any]:
     """Retrieves existing notes or synthesizes standalone GfG notes, auto-upgrading stale deterministic notes & placeholder titles."""
     db = db_conn
@@ -260,8 +911,9 @@ async def get_or_generate_lesson_notes(
 
     cur.execute(
         """
-        SELECT l.id, l.title, l.video_id, l.video_url, l.start_sec, l.end_sec, l.source_id, l.chapter_title, s.title AS source_title
+        SELECT l.id, l.title, l.video_id, l.video_url, l.start_sec, l.end_sec, l.source_id, l.chapter_title, l.transcript_type, s.title AS source_title, c.owner_id
         FROM lessons l
+        JOIN courses c ON c.id = l.course_id
         LEFT JOIN sources s ON s.id = l.source_id
         WHERE l.id = ? AND l.course_id = ?;
         """,
@@ -280,6 +932,8 @@ async def get_or_generate_lesson_notes(
     existing_mode = (existing["generation_mode"] if (existing and "generation_mode" in existing_keys) else "deterministic") or "deterministic"
     existing_md = (existing["content_markdown"] if existing else "") or ""
 
+    if user_secrets is None and lesson_row["owner_id"] != "local":
+        user_secrets = get_user_decrypted_secrets(db, lesson_row["owner_id"])
     llm_available = _has_any_llm_key() or bool(user_secrets)
     needs_upgrade = (
         existing is not None
@@ -289,7 +943,10 @@ async def get_or_generate_lesson_notes(
     )
     is_empty_placeholder = (
         existing is not None
-        and ("No transcript or captions" in existing_md or not existing_md.strip())
+        and (lesson_row["transcript_type"] == "structured_metadata" or "No transcript or captions" in existing_md or not existing_md.strip()
+             or (existing_mode == "deterministic" and (
+                 "Aspect 1 (" in existing_md or "Watch for empty strings" in existing_md
+             )))
     )
 
     if existing and not force_regenerate and existing_md.strip() and not is_empty_placeholder and not needs_upgrade:
@@ -309,18 +966,20 @@ async def get_or_generate_lesson_notes(
         """
         SELECT id, chunk_index, start_sec, end_sec, content
         FROM chunks
-        WHERE lesson_id = ?
+        WHERE lesson_id = ? AND course_id = ?
         ORDER BY chunk_index ASC, start_sec ASC;
         """,
-        (lesson_id,),
+        (lesson_id, course_id),
     )
     chunks = [dict(r) for r in cur.fetchall()]
 
-    if not chunks and (lesson_row["video_id"] or lesson_row["video_url"]):
+    if lesson_row["transcript_type"] == "structured_metadata":
+        chunks = []
+    if fetch_missing_captions and not chunks and (lesson_row["video_id"] or lesson_row["video_url"]):
         try:
             from backend.services.transcription import ingest_lesson_transcript
             target_vid = lesson_row["video_id"] or lesson_row["video_url"]
-            await ingest_lesson_transcript(
+            ingested, _, _ = await ingest_lesson_transcript(
                 db,
                 course_id=course_id,
                 source_id=lesson_row["source_id"] or None,
@@ -333,69 +992,81 @@ async def get_or_generate_lesson_notes(
                 """
                 SELECT id, chunk_index, start_sec, end_sec, content
                 FROM chunks
-                WHERE lesson_id = ?
+                WHERE lesson_id = ? AND course_id = ?
                 ORDER BY chunk_index ASC, start_sec ASC;
                 """,
-                (lesson_id,),
+                (lesson_id, course_id),
             )
-            chunks = [dict(r) for r in cur.fetchall()]
+            chunks = [dict(r) for r in cur.fetchall()] if ingested else []
         except Exception as exc:
             logger.warning(f"[Notes] Auto-transcribe fallback for {lesson_id}: {exc}")
 
-    generated_md = await generate_llm_structured_notes(
-        lesson_title,
-        chunks,
-        db_conn=db,
-        bypass_cache=force_regenerate,
-        user_secrets=user_secrets,
-    )
+    evidence_rejected = False
+    try:
+        generated_md = await generate_llm_structured_notes(
+            lesson_title,
+            chunks,
+            db_conn=db,
+            bypass_cache=force_regenerate,
+            user_secrets=user_secrets,
+            cache_scope=course_id,
+        )
+    except InvalidNoteEvidence as exc:
+        logger.info("Rejected generated note evidence for lesson %s: %s", lesson_id, exc)
+        evidence_rejected = True
+        generated_md = None
+    promoted_title = None
     if generated_md:
         gen_mode = "llm"
         promoted_title = _extract_h1_title(generated_md)
-        if promoted_title and (
-            is_placeholder_lesson_title(lesson_title)
-            or (source_title and lesson_title.strip().lower() == source_title.strip().lower())
-        ):
-            cur.execute("UPDATE lessons SET title = ? WHERE id = ?;", (promoted_title, lesson_id))
-            lesson_title = promoted_title
     else:
-        generated_md = generate_no_key_structured_notes(lesson_title, chunks)
+        generated_md = generate_no_key_structured_notes(lesson_title, chunks, evidence_rejected=evidence_rejected)
         gen_mode = "deterministic"
 
+    if promoted_title and (
+        is_placeholder_lesson_title(lesson_title)
+        or (source_title and lesson_title.casefold() == source_title.casefold())
+    ):
+        unique_title = promoted_title
+        ordinal = 2
+        while db.execute(
+            "SELECT 1 FROM lessons WHERE course_id = ? AND id != ? AND lower(title) = lower(?);",
+            (course_id, lesson_id, unique_title),
+        ).fetchone():
+            unique_title = f"{promoted_title} · {ordinal}"
+            ordinal += 1
+        cur.execute("UPDATE lessons SET title = ? WHERE id = ? AND title = ?;", (unique_title, lesson_id, lesson_title))
+        lesson_title = cur.execute("SELECT title FROM lessons WHERE id = ?;", (lesson_id,)).fetchone()[0]
+
     now_iso = datetime.now(timezone.utc).isoformat()
-    if existing:
-        cur.execute(
-            """
-            UPDATE notes
-            SET content_markdown = ?, is_generated = 1, generation_mode = ?, updated_at = ?
-            WHERE id = ?;
-            """,
-            (generated_md, gen_mode, now_iso, existing["id"]),
-        )
-        note_id = existing["id"]
-        personal_notes = existing["personal_notes"] or ""
-    else:
-        note_id = str(uuid.uuid4())
-        personal_notes = ""
-        cur.execute(
-            """
-            INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes, is_generated, generation_mode, updated_at)
-            VALUES (?, ?, ?, ?, '', 1, ?, ?);
-            """,
-            (note_id, course_id, lesson_id, generated_md, gen_mode, now_iso),
-        )
+    # Concurrent generation and personal saves share one row without replacing either column.
+    saved = cur.execute(
+        """
+        INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes, is_generated, generation_mode, updated_at)
+        VALUES (?, ?, ?, ?, '', 1, ?, ?)
+        ON CONFLICT(lesson_id) DO UPDATE SET
+            content_markdown = excluded.content_markdown,
+            is_generated = 1,
+            generation_mode = excluded.generation_mode,
+            updated_at = excluded.updated_at
+        WHERE (notes.generation_mode != 'llm' AND (notes.is_generated = 1 OR trim(notes.content_markdown) = ''))
+           OR (? = 1 AND (excluded.generation_mode = 'llm' OR ? = 1))
+        RETURNING id, content_markdown, personal_notes, is_generated, generation_mode, updated_at;
+        """,
+        (str(uuid.uuid4()), course_id, lesson_id, generated_md, gen_mode, now_iso, force_regenerate, evidence_rejected),
+    ).fetchone()
+    if saved is None:
+        saved = cur.execute(
+            "SELECT id, content_markdown, personal_notes, is_generated, generation_mode, updated_at "
+            "FROM notes WHERE lesson_id = ?;", (lesson_id,),
+        ).fetchone()
     db.commit()
 
     return {
-        "id": note_id,
+        **dict(saved),
         "course_id": course_id,
         "lesson_id": lesson_id,
-        "content_markdown": generated_md,
-        "personal_notes": personal_notes,
-        "is_generated": 1,
-        "generation_mode": gen_mode,
         "lesson_title": lesson_title,
-        "updated_at": now_iso,
     }
 
 
@@ -406,40 +1077,14 @@ def save_personal_notes(
     personal_notes: str,
 ) -> Dict[str, Any]:
     """Saves or updates user's personal study notes for a lesson."""
-    cur = db.cursor()
-    cur.execute("SELECT * FROM notes WHERE lesson_id = ?;", (lesson_id,))
-    existing = cur.fetchone()
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    if existing:
-        cur.execute(
-            "UPDATE notes SET personal_notes = ?, updated_at = ? WHERE id = ?;",
-            (personal_notes, now_iso, existing["id"]),
-        )
-        note_id = existing["id"]
-        content_md = existing["content_markdown"] or ""
-        is_gen = existing["is_generated"]
-        gen_mode = existing["generation_mode"] if "generation_mode" in existing.keys() else "deterministic"
-    else:
-        note_id = str(uuid.uuid4())
-        content_md = ""
-        is_gen = 0
-        gen_mode = "deterministic"
-        cur.execute(
-            """
-            INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes, is_generated, generation_mode, updated_at)
-            VALUES (?, ?, ?, '', ?, 0, 'deterministic', ?);
-            """,
-            (note_id, course_id, lesson_id, personal_notes, now_iso),
-        )
+    saved = db.execute(
+        """
+        INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes, is_generated, generation_mode, updated_at)
+        VALUES (?, ?, ?, '', ?, 0, 'deterministic', ?)
+        ON CONFLICT(lesson_id) DO UPDATE SET personal_notes = excluded.personal_notes, updated_at = excluded.updated_at
+        RETURNING *;
+        """,
+        (str(uuid.uuid4()), course_id, lesson_id, personal_notes, datetime.now(timezone.utc).isoformat()),
+    ).fetchone()
     db.commit()
-    return {
-        "id": note_id,
-        "course_id": course_id,
-        "lesson_id": lesson_id,
-        "content_markdown": content_md,
-        "personal_notes": personal_notes,
-        "is_generated": is_gen,
-        "generation_mode": gen_mode,
-        "updated_at": now_iso,
-    }
+    return dict(saved)

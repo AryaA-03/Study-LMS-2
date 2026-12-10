@@ -1,26 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  Database,
-  Download,
-  FileText,
-  Globe,
-  Loader2,
-  Play,
-  Printer,
-  RefreshCw,
-  Search,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-  Youtube,
-  Zap,
-} from 'lucide-react';
-import { api, Course, CramSheet, JobStatus, Quiz, QuizSubmitResult, SystemSettings } from '../../api/client';
-import { formatSecToPill, MarkdownView } from '../MarkdownView';
+import React, { useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { api } from '../../api/client';
 
 import { ModalShell } from './ModalShell';
+
+type SyllabusPreview = Awaited<ReturnType<typeof api.matchSyllabus>>;
 
 export const SyllabusModal: React.FC<{
   courseId: string;
@@ -30,8 +14,11 @@ export const SyllabusModal: React.FC<{
 }> = ({ courseId, onClose, onApplied, onToast }) => {
   const [text, setText] = useState('');
   const [strictness, setStrictness] = useState<'strict' | 'balanced' | 'comprehensive'>('balanced');
-  const [preview, setPreview] = useState<any>(null);
+  const [preview, setPreview] = useState<SyllabusPreview | null>(null);
   const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [review, setReview] = useState<'topics' | 'videos'>('topics');
+  const invalidatePreview = () => { setPreview(null); setSelected([]); };
 
   const handlePreview = async () => {
     if (!text.trim()) return;
@@ -39,6 +26,8 @@ export const SyllabusModal: React.FC<{
     try {
       const res = await api.matchSyllabus(courseId, text.trim(), strictness);
       setPreview(res);
+      setSelected(res.lessons.filter((item) => item.is_matched).map((item) => item.id));
+      setReview('topics');
     } catch (e: any) {
       onToast(`Match error: ${e.message}`);
     } finally {
@@ -50,9 +39,8 @@ export const SyllabusModal: React.FC<{
     if (!preview) return;
     setBusy(true);
     try {
-      const ids = (preview.lessons || []).filter((m: any) => m.is_matched || m.matched).map((m: any) => m.id || m.lesson_id);
-      await api.applySyllabus(courseId, text.trim(), ids, strictness);
-      onToast(`Applied syllabus alignment (${ids.length} lessons kept)`);
+      await api.applySyllabus(courseId, text.trim(), selected, strictness);
+      onToast(`Applied syllabus alignment (${selected.length} lessons kept)`);
       onApplied();
       onClose();
     } catch (e: any) {
@@ -72,7 +60,9 @@ export const SyllabusModal: React.FC<{
       <div className="space-y-3 text-xs">
         <textarea
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => { setText(e.target.value); invalidatePreview(); }}
+          disabled={busy}
+          aria-label="University syllabus"
           rows={5}
           placeholder="Paste syllabus units here (e.g., Unit 1: DFA, NFA, Epsilon-NFA, Minimization...)"
           className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
@@ -83,7 +73,9 @@ export const SyllabusModal: React.FC<{
               <button
                 key={s}
                 type="button"
-                onClick={() => setStrictness(s)}
+                onClick={() => { setStrictness(s); invalidatePreview(); }}
+                disabled={busy}
+                aria-pressed={strictness === s}
                 className={`rounded-md border px-2.5 py-1 font-semibold capitalize ${
                   strictness === s
                     ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
@@ -107,37 +99,33 @@ export const SyllabusModal: React.FC<{
         {preview && (
           <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 space-y-2">
             <div className="flex items-center justify-between font-bold text-[var(--fg-primary)]">
-              <span>
-                Matched: {preview.matched_lessons_count ?? (preview.lessons || []).filter((m: any) => m.is_matched || m.matched).length} of {preview.total_lessons ?? 0} lessons
-              </span>
-              <button
-                type="button"
-                onClick={handleApply}
-                disabled={busy}
-                className="rounded-lg bg-[var(--success)] px-3.5 py-1.5 text-xs font-semibold text-white"
-              >
-                Apply to Schedule
-              </button>
+              <span>Matched: {preview.matched_lessons_count} / {preview.total_lessons} lessons</span>
+              <button type="button" onClick={handleApply} disabled={busy || selected.length === 0}
+                className="study-primary disabled:opacity-50">Apply to Schedule</button>
             </div>
-            {(preview.lessons || []).length > 0 && (
-              <div className="max-h-44 overflow-y-auto space-y-1 border-t border-[var(--border-subtle)] pt-2">
-                {(preview.lessons || []).map((m: any, idx: number) => {
-                  const matched = Boolean(m.is_matched || m.matched);
-                  return (
-                    <div key={m.id || m.lesson_id || idx} className="flex items-center justify-between gap-2 text-xs">
-                      <span className={matched ? 'text-[var(--fg-primary)] font-medium truncate' : 'text-[var(--fg-muted)] line-through truncate'}>
-                        {matched ? '✓ ' : '✗ '}
-                        {m.title || m.lesson_title || 'Lesson'}
-                      </span>
-                      {m.score !== undefined && (
-                        <span className="shrink-0 font-mono text-xs text-[var(--fg-muted)]">
-                          {Math.round((m.score || 0) * 100)}%
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+            <p className="text-[var(--fg-secondary)]">{selected.length} selected · {preview.saved_minutes} min saved by the suggested match</p>
+            <div className="flex gap-2">
+              <button type="button" aria-pressed={review === 'topics'} onClick={() => setReview('topics')}>By Syllabus Topic</button>
+              <button type="button" aria-pressed={review === 'videos'} onClick={() => setReview('videos')}>All Videos Checklist</button>
+            </div>
+            {review === 'topics' ? (
+              <ul aria-label="Matched syllabus topics" className="max-h-44 overflow-y-auto border-t border-[var(--border-subtle)] pt-2">
+                {preview.topics.map((item, index) => (
+                  <li key={index} className="py-1">{item.topic} · {item.matched_lesson_count} matched</li>
+                ))}
+              </ul>
+            ) : (
+              <fieldset aria-label="Choose lessons to keep" className="max-h-44 overflow-y-auto space-y-1 border-t border-[var(--border-subtle)] pt-2">
+                {preview.lessons.map((item) => (
+                  <label key={item.id} className="flex items-center gap-2">
+                    <input type="checkbox" checked={selected.includes(item.id)}
+                      onChange={(event) => setSelected((current) => event.target.checked
+                        ? [...current, item.id] : current.filter((id) => id !== item.id))} />
+                    <span>{item.title}</span>
+                    <span className="ml-auto text-[var(--fg-secondary)]">{Math.round(item.match_score * 100)}%</span>
+                  </label>
+                ))}
+              </fieldset>
             )}
           </div>
         )}

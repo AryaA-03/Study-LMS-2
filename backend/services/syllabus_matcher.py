@@ -138,13 +138,13 @@ def parse_syllabus_topics(raw_text: str) -> List[Dict[str, Any]]:
 
         # Split line by common topic delimiters: commas, semicolons, bullets, numbered lists
         # E.g. "1. DFA, NFA, Minimization of DFA; Pumping Lemma"
-        clean_line = re.sub(r"^[\s\*\-\•\–\—\d+\.]+\s*", "", line)
-        delimiters = r"[,;•\*\-\–\—]|\s+\d+\.\s+"
+        clean_line = re.sub(r"^[\s*•–—-]*(?:\d+[.)]\s+)?", "", line)
+        delimiters = r"[,;•]|\s+[*–—-]\s+|\s+\d+[.)]\s+"
         parts = [p.strip() for p in re.split(delimiters, clean_line) if p.strip()]
 
         for part in parts:
             # Strip trailing punctuation
-            part_cleaned = re.sub(r"^[0-9\.\-\:\)]+\s*", "", part).strip(" .,;:()")
+            part_cleaned = re.sub(r"^\d+[.):]\s+", "", part).strip(" .,;:()")
             if len(part_cleaned) >= 3 and not any(part_cleaned.lower().startswith(p) for p in noise_prefixes):
                 tokens = clean_tokens(part_cleaned)
                 if tokens:

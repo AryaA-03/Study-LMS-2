@@ -136,11 +136,9 @@ def group_playlist_lessons(
         )
 
         # Optional subtitle/transcript overlap boost when available
-        sim_sub = 0.0
-        if kw_tokens:
-            prev_kw = transcript_keywords.get(str(prev_cluster[-1][0].get("id", "")), set())
-            if prev_kw:
-                sim_sub = _jaccard(kw_tokens, prev_kw)
+        prev_kw = transcript_keywords.get(str(prev_cluster[-1][0].get("id", "")), set())
+        sim_sub = _jaccard(kw_tokens, prev_kw)
+        strong_transcript_match = sim_sub >= 0.60 and len(kw_tokens & prev_kw) >= 3
 
         # If this video is explicitly an example/problem with a short/generic stem (e.g., "Example 1"),
         # attach it directly to the preceding topic cluster!
@@ -153,6 +151,7 @@ def group_playlist_lessons(
             or is_generic_example
             or sim_title >= similarity_threshold
             or (sim_title >= 0.25 and sim_sub >= 0.30)
+            or strong_transcript_match
         )
 
         # Avoid overly huge mega-clusters (> 10 videos in one topic)
@@ -166,6 +165,11 @@ def group_playlist_lessons(
         stems = [item[1] for item in cluster]
         titles = [str(item[0].get("title") or "") for item in cluster]
         label = _pick_group_label(stems, titles)
+        if len(cluster) > 1:
+            evidence = set().union(*(transcript_keywords.get(str(les.get("id", "")), set()) for les, _, _ in cluster))
+            best = max(stems, key=lambda stem: len(_stem_tokens(stem) & evidence))
+            if len(_stem_tokens(best) & evidence) >= 2:
+                label = best[:80]
         for les, _, _ in cluster:
             results.append(
                 {
@@ -182,10 +186,11 @@ def cluster_course_topics(db: sqlite3.Connection, course_id: str) -> Dict[str, A
     """Run topic clustering across all lessons in a course and persist `chapter_title`."""
     rows = db.execute(
         """
-        SELECT id, title, chapter_title, order_index
-        FROM lessons
-        WHERE course_id = ?
-        ORDER BY order_index ASC, id ASC;
+        SELECT l.id, l.title, l.chapter_title, l.order_index, s.source_type
+        FROM lessons l
+        LEFT JOIN sources s ON s.id = l.source_id
+        WHERE l.course_id = ?
+        ORDER BY l.order_index ASC, l.id ASC;
         """,
         (course_id,),
     ).fetchall()
@@ -201,7 +206,7 @@ def cluster_course_topics(db: sqlite3.Connection, course_id: str) -> Dict[str, A
     # Collect top transcript keywords per lesson when chunks exist
     transcript_keywords: Dict[str, Set[str]] = {}
     chunk_rows = db.execute(
-        "SELECT lesson_id, content FROM chunks WHERE course_id = ?;",
+        "SELECT lesson_id, content FROM chunks WHERE course_id = ? ORDER BY lesson_id, chunk_index;",
         (course_id,),
     ).fetchall()
     by_lesson: Dict[str, List[str]] = {}
@@ -215,6 +220,20 @@ def cluster_course_topics(db: sqlite3.Connection, course_id: str) -> Dict[str, A
         transcript_keywords[lid] = {w for w, _ in counts.most_common(12)}
 
     grouped = group_playlist_lessons(lessons, transcript_keywords=transcript_keywords)
+    row_by_id = {row["id"]: row for row in rows}
+    module_sizes = Counter(row["chapter_title"] for row in rows if row["chapter_title"])
+    for item in grouped:
+        row = row_by_id[item["lesson_id"]]
+        existing = row["chapter_title"]
+        inferred_singleton = (
+            row["source_type"] == "youtube_playlist"
+            and item["group_size"] > 1
+            and module_sizes[existing] == 1
+            and bool(transcript_keywords.get(row["id"]))
+            and existing == _pick_group_label([normalize_topic_stem(row["title"])], [row["title"]])
+        )
+        if existing and not inferred_singleton:
+            item["chapter_title"] = existing
 
     topic_counts: Dict[str, int] = {}
     for item in grouped:

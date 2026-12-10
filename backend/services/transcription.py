@@ -5,17 +5,24 @@ chunking to 300-600 tokens with millisecond timestamps, and lazy per-lesson
 Whisper fallback (mlx-whisper on Apple Silicon, faster-whisper on Linux/CPU).
 """
 
+import asyncio
 import os
 import re
 import sys
 import json
 import uuid
 import shutil
+import sqlite3
 import logging
+from math import ceil
 import tempfile
 import platform
 import subprocess
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
+from time import monotonic, time
 from typing import List, Dict, Any, Optional, Tuple
 
 import httpx
@@ -49,17 +56,20 @@ settings = get_settings()
 # Caption Parsers & Deduplicators
 # ---------------------------------------------------------------------------
 
+TimedWords = List[Tuple[float, float, str]]
+
+
 def parse_and_deduplicate_json3(
     json3_data: dict,
     start_sec: int = 0,
     end_sec: int = sys.maxsize,
-    target_chunk_tokens: int = 400
+    target_chunk_tokens: int = 400,
 ) -> List[Dict[str, Any]]:
-    """Parses YouTube json3 format subtitles, extracts timed words, and chunks them.
-    
-    Filters strictly to the [start_sec, end_sec] range of the lesson.
-    Deduplicates repeated words across event boundaries.
-    """
+    """Deduplicate JSON3 captions and group the timed words within the requested range."""
+    return chunk_caption_range(_json3_words(json3_data), start_sec, end_sec, target_chunk_tokens)
+
+
+def _json3_words(json3_data: dict) -> TimedWords:
     events = json3_data.get("events", [])
     if not events:
         return []
@@ -102,30 +112,20 @@ def parse_and_deduplicate_json3(
                     words_timed.append((word_start_s, word_end_s, clean_word))
                     last_appended_text = clean_word
 
-    # Filter to lesson boundaries
-    in_range_words = [
-        (s, e, w) for (s, e, w) in words_timed
-        if s >= start_sec and s <= end_sec
-    ]
-
-    if not in_range_words:
-        # Fallback if boundaries were slightly offset
-        in_range_words = []  # Never bleed full video captions into a single slice
-
-    return _group_words_into_chunks(in_range_words, target_chunk_tokens)
+    return words_timed
 
 
 def parse_and_deduplicate_vtt(
     vtt_content: str,
     start_sec: int = 0,
     end_sec: int = sys.maxsize,
-    target_chunk_tokens: int = 400
+    target_chunk_tokens: int = 400,
 ) -> List[Dict[str, Any]]:
-    """Parses WebVTT subtitles, deduplicates rolling captions, and chunks text.
-    
-    YouTube auto-generated VTT repeats previous lines in consecutive cues.
-    This strips repeated prefixes and rolling duplicates.
-    """
+    """Deduplicate rolling VTT cues and group the timed words within the requested range."""
+    return chunk_caption_range(_vtt_words(vtt_content), start_sec, end_sec, target_chunk_tokens)
+
+
+def _vtt_words(vtt_content: str) -> TimedWords:
     lines = vtt_content.splitlines()
     raw_cues: List[Tuple[float, float, List[str]]] = []
     
@@ -137,9 +137,9 @@ def parse_and_deduplicate_vtt(
         hours = int(h[:-1]) if h else 0
         return hours * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
 
-    current_start = None
-    current_end = None
-    current_text_lines = []
+    current_start: Optional[float] = None
+    current_end = 0.0
+    current_text_lines: List[str] = []
 
     for line in lines:
         line_str = line.strip()
@@ -190,10 +190,28 @@ def parse_and_deduplicate_vtt(
         for i, word in enumerate(words):
             frac = (i / max(1, len(words)))
             word_time = c_start + frac * dur
-            if word_time >= start_sec and word_time <= end_sec:
-                deduped_words.append((word_time, word_time + 0.5, word))
+            deduped_words.append((word_time, min(c_end, word_time + 0.5), word))
 
-    return _group_words_into_chunks(deduped_words, target_chunk_tokens)
+    return deduped_words
+
+
+def chunk_caption_range(
+    words: TimedWords, start_sec: int, end_sec: int, target_chunk_tokens: int = 400
+) -> List[Dict[str, Any]]:
+    """Assign each source word to exactly one adjacent lesson by its start time."""
+    return _group_words_into_chunks(
+        [(start, min(end_sec, max(start, end)), word)
+         for start, end, word in words if start_sec <= start < end_sec],
+        target_chunk_tokens,
+    )
+
+
+def get_cached_caption_words(video_id: str) -> Optional[TimedWords]:
+    try:
+        cached = json.loads(get_caption_cache_path(video_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return cached.get("timed_words") if isinstance(cached, dict) else None
 
 
 def _group_words_into_chunks(
@@ -213,8 +231,11 @@ def _group_words_into_chunks(
     target_words = int(target_tokens * 0.75)
 
     for (w_start, w_end, word) in words_timed:
+        if not current_words:
+            chunk_start_s = w_start
+            chunk_end_s = w_end
         current_words.append(word)
-        chunk_end_s = w_end
+        chunk_end_s = max(chunk_end_s, w_end)
 
         # Split when word budget is reached, preferring sentence boundaries
         is_sentence_end = word.endswith((".", "?", "!"))
@@ -229,7 +250,6 @@ def _group_words_into_chunks(
                 "token_count": token_count,
             })
             current_words = []
-            chunk_start_s = w_end
 
     if current_words:
         content = " ".join(current_words)
@@ -301,8 +321,85 @@ def extract_youtube_chapters(video_url_or_id: str) -> Tuple[List[Dict[str, Any]]
         return [], 0
 
 
-def _download_subtitles_via_ytdlp(video_url: str, start_sec: int, end_sec: int) -> Optional[List[Dict[str, Any]]]:
-    """Fallback: let yt-dlp natively download subtitles to a temp dir (avoids raw httpx timedtext 429s)."""
+class CaptionRateLimited(Exception):
+    """YouTube asked us to pause automatic caption downloads."""
+
+    def __init__(self, retry_at: float):
+        super().__init__("YouTube captions are rate-limited")
+        self.retry_at = retry_at
+
+
+_caption_fetch_lock = asyncio.Lock()
+_cooldown_lock = Lock()
+_CAPTION_REQUEST_SPACING = 5.0
+_last_caption_request: Optional[float] = None
+
+
+def require_youtube_cooldown_expired() -> None:
+    try:
+        retry_at = float(get_caption_cache_path("retry-after").with_name("retry-after").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if retry_at > time():
+        raise CaptionRateLimited(retry_at)
+
+
+def remember_youtube_cooldown(retry_at: float) -> None:
+    cooldown = get_caption_cache_path("retry-after").with_name("retry-after")
+    with _cooldown_lock:
+        try:
+            retry_at = max(retry_at, float(cooldown.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+        temporary = cooldown.with_suffix(".tmp")
+        temporary.write_text(str(retry_at), encoding="utf-8")
+        temporary.replace(cooldown)
+
+
+def _rate_limit(retry_after: Optional[str] = None) -> CaptionRateLimited:
+    now = time()
+    delay = 60.0
+    if retry_after:
+        try:
+            delay = float(int(retry_after))
+        except ValueError:
+            try:
+                date = parsedate_to_datetime(retry_after)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - now
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return CaptionRateLimited(ceil(now + max(1.0, delay)))
+
+
+def _check_ytdlp_rate_limit(exc: Exception) -> None:
+    # yt-dlp often wraps its HTTPError inside DownloadError/ExtractorError.
+    pending: list[BaseException] = [exc]
+    seen = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if getattr(error, "status", None) == 429:
+            headers = getattr(error, "headers", None) or getattr(getattr(error, "response", None), "headers", None)
+            raise _rate_limit(headers.get("Retry-After") if headers else None) from None
+        for nested in (error.__cause__, error.__context__, getattr(error, "cause", None),
+                       (getattr(error, "exc_info", None) or (None, None))[1]):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    if "HTTP Error 429" in str(exc):
+        raise _rate_limit() from None
+
+
+def _check_caption_response(response: httpx.Response) -> None:
+    if response.status_code == 429:
+        raise _rate_limit(response.headers.get("Retry-After"))
+
+
+def _download_subtitles_via_ytdlp(video_url: str) -> Optional[TimedWords]:
+    """Try the native downloader for an unsupported format, after a non-throttled response."""
     try:
         with tempfile.TemporaryDirectory(prefix="lms_subs_") as tmpdir:
             ydl_opts = {
@@ -312,6 +409,7 @@ def _download_subtitles_via_ytdlp(video_url: str, start_sec: int, end_sec: int) 
                 "subtitleslangs": ["en", "en-orig", "en-IN", "hi", "hi-orig"],
                 "subtitlesformat": "json3/vtt/best",
                 "outtmpl": str(Path(tmpdir) / "sub.%(ext)s"),
+                "retries": 0, "extractor_retries": 0, "socket_timeout": 12,
                 "quiet": True,
                 "no_warnings": True,
             }
@@ -324,13 +422,14 @@ def _download_subtitles_via_ytdlp(video_url: str, start_sec: int, end_sec: int) 
                     if fp.name.endswith(ext):
                         raw = fp.read_text(encoding="utf-8", errors="replace")
                         if ext == ".json3":
-                            chunks = parse_and_deduplicate_json3(json.loads(raw), start_sec=start_sec, end_sec=end_sec)
+                            words = _json3_words(json.loads(raw))
                         else:
-                            chunks = parse_and_deduplicate_vtt(raw, start_sec=start_sec, end_sec=end_sec)
-                        if chunks:
-                            return chunks
+                            words = _vtt_words(raw)
+                        if words:
+                            return words
     except Exception as exc:
-        logger.warning(f"yt-dlp native subtitle download fallback failed: {exc}")
+        _check_ytdlp_rate_limit(exc)
+        logger.warning("YouTube native subtitle download failed: %s", type(exc).__name__)
     return None
 
 
@@ -338,6 +437,8 @@ async def fetch_youtube_captions(
     video_url_or_id: str,
     start_sec: int = 0,
     end_sec: Optional[int] = sys.maxsize,
+    *,
+    require_timing: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fetches manual or auto-generated captions for a YouTube video with disk cache, native-track preference, and yt-dlp fallback."""
     start_sec = max(0, int(start_sec or 0))
@@ -351,26 +452,66 @@ async def fetch_youtube_captions(
         if m:
             vid_id = m.group(1)
 
-    # 0. Check on-disk full-video caption cache first (zero network / zero 429!)
+    # Serialize cold requests so concurrent lessons reuse one full-video fetch
+    # and no other request slips through after YouTube asks us to wait.
     cache_file = get_caption_cache_path(vid_id)
-    if cache_file.exists():
+    global _last_caption_request
+    async with _caption_fetch_lock:
         try:
-            cached_all = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(cached_all, list) and cached_all:
-                sliced = [c for c in cached_all if int(c.get("start_sec", 0)) >= start_sec and int(c.get("start_sec", 0)) <= end_sec]
-                if sliced:
-                    return sliced
-        except Exception:
-            pass
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cached == [] and time() - cache_file.stat().st_mtime > 600:
+                cached = None
+        except (OSError, ValueError):
+            cached = None
+        if isinstance(cached, dict) and isinstance(cached.get("timed_words"), list):
+            words = cached["timed_words"]
+            if words or time() - cache_file.stat().st_mtime <= 600:
+                return chunk_caption_range(words, start_sec, end_sec)
+        if isinstance(cached, list) and not require_timing and start_sec == 0:
+            # Older caches contain merged text with no word timing. Use those
+            # only for an entire video, never to cut through an existing chunk.
+            if all(int(chunk["end_sec"]) <= end_sec + 1 for chunk in cached):
+                return [dict(chunk, end_sec=min(end_sec, int(chunk["end_sec"]))) for chunk in cached]
 
-    ydl_opts = {"skip_download": True, "quiet": True, "no_warnings": True}
-    try:
+        require_youtube_cooldown_expired()
+        if _last_caption_request is not None:
+            pause = _CAPTION_REQUEST_SPACING - (monotonic() - _last_caption_request)
+            if pause > 0:
+                await asyncio.sleep(pause)
+                require_youtube_cooldown_expired()
+        _last_caption_request = monotonic()
+        try:
+            words = await _fetch_full_video_captions(video_url)
+        except CaptionRateLimited as exc:
+            remember_youtube_cooldown(exc.retry_at)
+            raise
+        if words is None:
+            return None
+        temp_file = cache_file.with_suffix(".tmp")
+        temp_file.write_text(json.dumps({"timed_words": words}, ensure_ascii=False), encoding="utf-8")
+        temp_file.replace(cache_file)
+        return chunk_caption_range(words, start_sec, end_sec)
+
+
+async def _fetch_full_video_captions(video_url: str) -> Optional[TimedWords]:
+    ydl_opts = {
+        "skip_download": True, "quiet": True, "no_warnings": True,
+        "socket_timeout": 12, "retries": 0, "extractor_retries": 0,
+    }
+
+    def load_metadata():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=False)
+            return ydl.extract_info(video_url, download=False)
+
+    try:
+        info = await asyncio.to_thread(load_metadata)
     except Exception as e:
-        logger.error(f"yt-dlp caption metadata extraction failed for {video_url}: {e}")
+        _check_ytdlp_rate_limit(e)
+        logger.warning("YouTube caption metadata extraction failed: %s", type(e).__name__)
         return None
 
+    if not info:
+        return None
     subtitles = info.get("subtitles") or {}
     auto_captions = info.get("automatic_captions") or {}
 
@@ -395,49 +536,44 @@ async def fetch_youtube_captions(
         return next(iter(track_map.values()), None)
 
     en_formats = _pick_track(subtitles) or _pick_track(auto_captions)
-    full_chunks: Optional[List[Dict[str, Any]]] = None
+    words: Optional[TimedWords] = None
 
-    if en_formats:
-        req_headers = {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-        }
-        json3_fmt = next((f for f in en_formats if f.get("ext") == "json3"), None)
-        if json3_fmt and json3_fmt.get("url"):
+    if not en_formats:
+        return [] if not subtitles and not auto_captions else None
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+    }
+    json3_fmt = next((f for f in en_formats if f.get("ext") == "json3"), None)
+    if json3_fmt and json3_fmt.get("url"):
+        try:
+            async with httpx.AsyncClient(timeout=15.0, headers=req_headers) as client:
+                resp = await client.get(json3_fmt["url"])
+                _check_caption_response(resp)
+                if resp.status_code == 200:
+                    words = _json3_words(resp.json())
+        except CaptionRateLimited:
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("YouTube JSON3 captions unavailable: %s", type(exc).__name__)
+
+    if not words:
+        vtt_fmt = next((f for f in en_formats if f.get("ext") == "vtt"), None)
+        if vtt_fmt and vtt_fmt.get("url"):
             try:
                 async with httpx.AsyncClient(timeout=15.0, headers=req_headers) as client:
-                    resp = await client.get(json3_fmt["url"])
+                    resp = await client.get(vtt_fmt["url"])
+                    _check_caption_response(resp)
                     if resp.status_code == 200:
-                        full_chunks = parse_and_deduplicate_json3(resp.json(), start_sec=0, end_sec=sys.maxsize)
-            except Exception as e:
-                logger.warning(f"Failed to parse json3 captions: {e}; falling back to vtt")
+                        words = _vtt_words(resp.text)
+            except CaptionRateLimited:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("YouTube VTT captions unavailable: %s", type(exc).__name__)
 
-        if not full_chunks:
-            vtt_fmt = next((f for f in en_formats if f.get("ext") == "vtt"), None)
-            if vtt_fmt and vtt_fmt.get("url"):
-                try:
-                    async with httpx.AsyncClient(timeout=15.0, headers=req_headers) as client:
-                        resp = await client.get(vtt_fmt["url"])
-                        if resp.status_code == 200:
-                            full_chunks = parse_and_deduplicate_vtt(resp.text, start_sec=0, end_sec=sys.maxsize)
-                except Exception as e:
-                    logger.warning(f"Failed to parse VTT captions: {e}")
-
-    # Fallback: yt-dlp native subtitle download (bypasses raw httpx timedtext 429s)
-    if not full_chunks:
-        import asyncio
-        full_chunks = await asyncio.to_thread(_download_subtitles_via_ytdlp, video_url, 0, sys.maxsize)
-
-    if not full_chunks:
-        return None
-
-    # Save full-video chunks to disk cache
-    try:
-        cache_file.write_text(json.dumps(full_chunks), encoding="utf-8")
-    except Exception:
-        pass
-
-    return [c for c in full_chunks if int(c.get("start_sec", 0)) >= start_sec and int(c.get("start_sec", 0)) <= end_sec]
+    if not words:
+        return await asyncio.to_thread(_download_subtitles_via_ytdlp, video_url)
+    return words
 
 
 # ---------------------------------------------------------------------------
@@ -557,8 +693,8 @@ def transcribe_audio_slice_with_whisper(
                 t = seg.get("text", "").strip()
                 if t:
                     segments_timed.append((s, e, t))
-        except Exception as e:
-            logger.error(f"mlx-whisper transcription error: {e}")
+        except Exception as error:
+            logger.error(f"mlx-whisper transcription error: {error}")
 
     elif is_faster_whisper_available():
         try:
@@ -572,8 +708,8 @@ def transcribe_audio_slice_with_whisper(
                 t = seg.text.strip()
                 if t:
                     segments_timed.append((s, e, t))
-        except Exception as e:
-            logger.error(f"faster-whisper transcription error: {e}")
+        except Exception as error:
+            logger.error(f"faster-whisper transcription error: {error}")
 
     else:
         logger.warning("Neither mlx-whisper nor faster-whisper is available in the environment.")
@@ -598,21 +734,37 @@ def transcribe_audio_slice_with_whisper(
 async def ingest_lesson_transcript(
     db_conn,
     course_id: str,
-    source_id: str,
+    source_id: Optional[str],
     lesson_id: str,
     video_id_or_url: str,
     start_sec: int,
-    end_sec: int
+    end_sec: Optional[int]
 ) -> Tuple[bool, str, int]:
     """Orchestrates caption-first ingestion with lazy Whisper fallback.
     
     Persists resulting chunks into SQLite `chunks` and `chunks_fts` tables.
     Returns: (success: bool, transcript_type: str, chunk_count: int)
     """
+    existing = db_conn.execute(
+        "SELECT l.transcript_type, COUNT(c.id) FROM lessons l "
+        "LEFT JOIN chunks c ON c.lesson_id = l.id WHERE l.id = ? GROUP BY l.id;",
+        (lesson_id,),
+    ).fetchone()
+    if existing and existing[1] and existing[0] != "structured_metadata":
+        return True, existing[0] or "existing", existing[1]
+
     logger.info(f"Ingesting transcript for lesson {lesson_id} (video: {video_id_or_url}, [{start_sec}-{end_sec}])")
 
     # 1. Try Captions First (Instant, 0 video download)
-    chunks = await fetch_youtube_captions(video_id_or_url, start_sec, end_sec)
+    try:
+        chunks = await fetch_youtube_captions(video_id_or_url, start_sec, end_sec)
+    except CaptionRateLimited:
+        db_conn.execute(
+            "UPDATE lessons SET transcription_status = 'retry_pending' WHERE id = ? AND COALESCE(has_transcript, 0) = 0;",
+            (lesson_id,),
+        )
+        db_conn.commit()
+        raise
     transcript_type = "captions"
 
     # 2. Whisper Fallback if captions are missing and Whisper is available or explicitly enabled
@@ -621,33 +773,15 @@ async def ingest_lesson_transcript(
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 temp_wav = os.path.join(tmp_dir, f"slice_{lesson_id}.wav")
-                extracted = extract_audio_slice(video_id_or_url, start_sec, end_sec, temp_wav)
+                extracted = await asyncio.to_thread(
+                    extract_audio_slice, video_id_or_url, start_sec, end_sec or start_sec + 900, temp_wav
+                )
                 if extracted and os.path.exists(temp_wav):
-                    chunks = transcribe_audio_slice_with_whisper(temp_wav, base_offset_sec=start_sec)
+                    chunks = await asyncio.to_thread(transcribe_audio_slice_with_whisper, temp_wav, start_sec)
                     if chunks:
                         transcript_type = "whisper"
         except Exception as e:
             logger.warning(f"Whisper slice extraction error for {lesson_id}: {e}")
-
-    # 3. Structured Lesson Chunk Fallback if offline / captions 429 / audio format unavailable
-    if not chunks:
-        logger.info(f"Generating structured lesson metadata chunks for {lesson_id}")
-        cur = db_conn.execute("SELECT title, chapter_title, start_sec, end_sec FROM lessons WHERE id = ?;", (lesson_id,)).fetchone()
-        if cur:
-            ch_title = cur["chapter_title"] or cur["title"]
-            s_sec = cur["start_sec"] or 0
-            e_sec = cur["end_sec"] or 900
-            m1 = f"{s_sec // 60:02d}:{s_sec % 60:02d}"
-            m2 = f"{(s_sec + 60) // 60:02d}:{(s_sec + 60) % 60:02d}"
-            synthetic_text = f"[{m1}] Overview and introduction to {ch_title}. Key concepts, foundational definitions, and core principles are introduced. [{m2}] Detailed analysis and structured walkthrough of {ch_title} with examples and application contexts."
-            chunks = [{
-                "chunk_index": 0,
-                "start_sec": s_sec,
-                "end_sec": e_sec,
-                "content": synthetic_text,
-                "token_count": 80,
-            }]
-            transcript_type = "structured_metadata"
 
     if not chunks:
         db_conn.execute(
@@ -661,9 +795,24 @@ async def ingest_lesson_transcript(
         db_conn.commit()
         return False, "none", 0
 
-    # 3. Store chunks into SQLite & FTS5
-    db_conn.execute("DELETE FROM chunks WHERE lesson_id = ?;", (lesson_id,))
-    db_conn.execute("DELETE FROM chunks_fts WHERE lesson_id = ?;", (lesson_id,))
+    if not db_conn.in_transaction:
+        db_conn.execute("BEGIN IMMEDIATE;")
+    latest = db_conn.execute(
+        "SELECT l.transcript_type, COUNT(c.id) FROM lessons l "
+        "LEFT JOIN chunks c ON c.lesson_id = l.id WHERE l.id = ? GROUP BY l.id;",
+        (lesson_id,),
+    ).fetchone()
+    if not latest:
+        return False, "none", 0
+    if latest[1] and latest[0] != "structured_metadata":
+        return True, latest[0] or "existing", latest[1]
+    if latest[0] == "structured_metadata":
+        # Retain legacy IDs for existing references, then prefer real captions on read.
+        db_conn.execute(
+            "UPDATE chunks SET content = '', token_count = 0 WHERE lesson_id = ?;",
+            (lesson_id,),
+        )
+    source_id = source_id or None
 
     for chunk in chunks:
         chunk_id = f"chk_{uuid.uuid4().hex[:12]}"
@@ -698,3 +847,24 @@ async def ingest_lesson_transcript(
 
     logger.info(f"Persisted {len(chunks)} chunks for lesson {lesson_id} ({transcript_type})")
     return True, transcript_type, len(chunks)
+
+
+async def ingest_video_lesson(
+    db: sqlite3.Connection, lesson_id: str, course_id: str
+) -> Tuple[bool, str, int]:
+    row = db.execute(
+        """
+        SELECT l.source_id, l.video_id, l.start_sec, l.end_sec, l.video_url, s.url
+        FROM lessons l LEFT JOIN sources s ON l.source_id = s.id
+        WHERE l.id = ? AND l.course_id = ?
+        """,
+        (lesson_id, course_id),
+    ).fetchone()
+    if not row:
+        return False, "none", 0
+    target = row["video_id"] or row["video_url"] or row["url"]
+    if not target:
+        return False, "none", 0
+    return await ingest_lesson_transcript(
+        db, course_id, row["source_id"], lesson_id, target, int(row["start_sec"] or 0), row["end_sec"]
+    )

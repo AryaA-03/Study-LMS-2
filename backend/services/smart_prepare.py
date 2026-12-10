@@ -1,72 +1,68 @@
-"""Smart Subtitle-First Semantic Partitioning & Auto-Build Service.
+"""Enrich provisional video clips from subtitles while preserving study progress."""
 
-Upgrades any long marathon video (including already-imported courses that were
-split into fixed `[MM:SS - MM:SS]` or `— Part N` slices) by:
-  1. Fetching full-video subtitles once (captions-first with en/en-IN/hi support + disk cache).
-  2. Running async subtitle-driven semantic topic partitioning (`partition_video_async`)
-     so each ~10-15 min clip has a real topic title and clean module grouping (`chapter_title`).
-  3. Preserving completed/skipped progress by >= 60% time-range overlap (zero duplicate clips!).
-  4. Clustering multi-video playlists into structured Topic Groups (`cluster_course_topics`).
-  5. Deterministically regenerating the schedule and enqueueing background study bundles via `JobWorker`.
-"""
-
-import logging
+import asyncio
 import re
 import sqlite3
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from collections import defaultdict
+from typing import Any, Dict, List, Optional
 
 from backend.infra.job_queue import enqueue_job, update_job_progress
-from backend.services.concept_partitioner import partition_video_async
+from backend.services.concept_partitioner import extract_deterministic_topic_title, partition_video_async
 from backend.services.topic_grouper import cluster_course_topics
-from backend.services.transcription import fetch_youtube_captions, extract_youtube_chapters
-
-logger = logging.getLogger("learn_lms.smart_prepare")
+from backend.services.transcription import (
+    chunk_caption_range,
+    extract_youtube_chapters,
+    fetch_youtube_captions,
+    get_cached_caption_words,
+)
+from backend.services.user_secrets import get_user_decrypted_secrets
 
 _FIXED_SLICE_RE = re.compile(
     r"(?:\[\d{1,2}:\d{2}(?::\d{2})?\s*[-–—]\s*\d{1,2}:\d{2}(?::\d{2})?\]|(?:[-–—]\s*|\(\s*)Part\s+\d+\)?)\s*$",
     re.IGNORECASE,
 )
 
+_PROVISIONAL_MODULE_RE = re.compile(
+    r"(?:core syllabus|general|untitled|(?:part|module|unit|section|chapter)\s+\d+)",
+    re.IGNORECASE,
+)
+
+
+def _chapter_topics(chapter: str) -> tuple[str, list[str]]:
+    """Read an uploader's chapter label and optional topic list."""
+    match = re.match(r"^\(([^)]+)\)\s*[-–—:]\s*(.*)$", chapter)
+    if not match:
+        return chapter, []
+    topics = [item.strip() for item in re.split(r"[,;]", match[2]) if item.strip()]
+    return match[1].strip(), topics
+
 
 def is_placeholder_lesson_title(title: str) -> bool:
-    """Return True if a lesson title is still a fixed-slice or Part-N placeholder."""
     return bool(_FIXED_SLICE_RE.search((title or "").strip()))
 
 
-def course_needs_semantic_repartition(db: sqlite3.Connection, course_id: str) -> List[str]:
-    """Return source_ids of long single videos currently stuck in placeholder slices."""
-    rows = db.execute(
-        """
-        SELECT source_id, title, video_id, start_sec, end_sec, is_excluded, status
-        FROM lessons
-        WHERE course_id = ? AND source_id IS NOT NULL
-        ORDER BY order_index ASC;
-        """,
-        (course_id,),
-    ).fetchall()
-
-    by_source: Dict[str, List[sqlite3.Row]] = {}
-    for r in rows:
-        by_source.setdefault(r["source_id"], []).append(r)
-
-    candidates: List[str] = []
-    for sid, items in by_source.items():
-        if len(items) < 2:
-            continue
-        unique_vids = {i["video_id"] for i in items if i["video_id"]}
-        if len(unique_vids) != 1:
-            continue
-        fixed_hits = sum(1 for i in items if is_placeholder_lesson_title(i["title"] or ""))
-        if fixed_hits >= max(2, len(items) // 2):
-            candidates.append(sid)
-    return candidates
-
-
-def _overlap_ratio(start_a: int, end_a: int, start_b: int, end_b: int) -> float:
-    dur_a = max(1, end_a - start_a)
-    ov = max(0, min(end_a, end_b) - max(start_a, start_b))
-    return ov / dur_a
+def _can_apply_semantic_ranges(db, rows, clips, captions) -> bool:
+    """Adjust only untouched placeholders with a one-to-one subtitle-backed mapping."""
+    if len(rows) != len(clips) or not captions or not all(
+        is_placeholder_lesson_title(row["title"]) and row["status"] == "not_started" for row in rows
+    ):
+        return False
+    if any(clip.get("partition_mode") != "semantic" for clip in clips):
+        return False
+    cue_times = {int(caption[field]) for caption in captions for field in ("start_sec", "end_sec")}
+    if any(clip["start_sec"] not in cue_times for clip in clips[1:]):
+        return False
+    return all(not db.execute(
+        """SELECT 1 FROM schedule_allocations WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM chunks WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM notes WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM quizzes WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM flashcards WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM screenshots WHERE lesson_id = :id
+           UNION ALL SELECT 1 FROM qa_threads WHERE lesson_id = :id
+           LIMIT 1""", {"id": row["id"]},
+    ).fetchone() for row in rows)
 
 
 async def smart_prepare_course(
@@ -75,213 +71,173 @@ async def smart_prepare_course(
     force_repartition: bool = False,
     job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Upgrade placeholder-slice long videos using subtitles, preserve completion by overlap, repack schedule, and enqueue bundles."""
-    course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
+    """Assign semantic titles and modules to existing clips and index their subtitles."""
+    course = db.execute("SELECT owner_id FROM courses WHERE id = ?;", (course_id,)).fetchone()
     if not course:
         raise ValueError("Course not found")
+    owner_id = course["owner_id"]
+    secrets = get_user_decrypted_secrets(db, owner_id) if owner_id != "local" else None
 
-    repartitioned_sources = 0
-    new_topics_count = 0
+    videos: Dict[tuple[str, str], List[sqlite3.Row]] = defaultdict(list)
+    for row in db.execute(
+        """
+        SELECT l.id, l.title, l.chapter_title, l.start_sec, l.end_sec, l.video_id, l.video_url, l.status,
+               s.id AS source_id, s.title AS source_title, s.source_type
+        FROM lessons l JOIN sources s ON s.id = l.source_id
+        WHERE l.course_id = ? AND l.video_id IS NOT NULL AND l.video_id != ''
+        ORDER BY l.start_sec, l.order_index, l.id;
+        """,
+        (course_id,),
+    ):
+        videos[row["source_id"], row["video_id"]].append(row)
 
-    target_sids = course_needs_semantic_repartition(db, course_id)
-    if force_repartition:
-        all_vid_sources = db.execute(
-            "SELECT id FROM sources WHERE course_id = ? AND source_type = 'youtube_video';",
-            (course_id,),
-        ).fetchall()
-        for s in all_vid_sources:
-            if s["id"] not in target_sids:
-                target_sids.append(s["id"])
+    targets = [
+        (source_id, video_id, rows)
+        for (source_id, video_id), rows in videos.items()
+        if (force_repartition and rows[0]["source_type"] == "youtube_video")
+        or (len(rows) > 1 and any(is_placeholder_lesson_title(row["title"]) for row in rows))
+    ]
+    updated_sources: set[str] = set()
+    updated_topics = 0
 
-    total_targets = max(1, len(target_sids))
-    for s_idx, sid in enumerate(target_sids, start=1):
-        src = db.execute("SELECT * FROM sources WHERE id = ? AND course_id = ?;", (sid, course_id)).fetchone()
-        if not src:
-            continue
-        first_les = db.execute(
-            "SELECT video_id, video_url, MAX(end_sec) as max_end FROM lessons WHERE source_id = ? AND course_id = ?;",
-            (sid, course_id),
-        ).fetchone()
-        vid_id = (first_les["video_id"] if first_les else None) or src["external_id"] or ""
-        vid_url = (first_les["video_url"] if first_les else None) or src["url"] or ""
-        total_dur = int((first_les["max_end"] if first_les and first_les["max_end"] else 0) or 3600)
-
-        if not (vid_id or vid_url):
-            continue
-
+    for index, (source_id, video_id, rows) in enumerate(targets):
         if job_id:
-            update_job_progress(db, job_id, "running", 20 + int((s_idx / total_targets) * 30), f"Fetching subtitles ({s_idx}/{total_targets})...")
-
-        transcript_chunks = await fetch_youtube_captions(vid_id or vid_url, start_sec=0, end_sec=total_dur + 600)
-        import asyncio as _aio
-        yt_chapters, detected_dur = await _aio.to_thread(extract_youtube_chapters, vid_id or vid_url)
-        if detected_dur and detected_dur > total_dur:
-            total_dur = detected_dur
-
-        if not transcript_chunks and not yt_chapters:
-            logger.info(f"[SmartPrepare] Neither captions nor chapters available for {vid_id or vid_url}; skipping repartition.")
+            progress = db.execute("SELECT status FROM jobs WHERE id = ?;", (job_id,)).fetchone()
+            if not progress or progress["status"] == "cancelled":
+                break
+            update_job_progress(
+                db, job_id, "running", 20 + 65 * index // len(targets),
+                f"Reading subtitles for video {index + 1} of {len(targets)}…",
+            )
+        duration = max(row["end_sec"] or 0 for row in rows)
+        if duration <= 0:
+            continue
+        captions = await fetch_youtube_captions(video_id, start_sec=0, end_sec=duration, require_timing=len(rows) > 1)
+        caption_words = get_cached_caption_words(video_id) if captions else None
+        chapters = [] if captions else (await asyncio.to_thread(extract_youtube_chapters, video_id))[0]
+        if not captions and not chapters:
             continue
 
-        if job_id:
-            update_job_progress(db, job_id, "running", 50 + int((s_idx / total_targets) * 25), "Analyzing topic boundaries from subtitles & chapters...")
-
-        video_meta = {
-            "id": vid_id,
-            "source_id": sid,
-            "title": src["title"] or "Lecture",
-            "url": vid_url,
-            "duration": total_dur,
-            "chapters": yt_chapters,
-        }
-        clips = await partition_video_async(video_meta, transcript_data=transcript_chunks, mode="auto", db_conn=db)
+        clips = await partition_video_async(
+            {
+                "id": video_id, "source_id": source_id, "title": rows[0]["source_title"] or "Lecture",
+                "url": rows[0]["video_url"], "duration": duration, "chapters": chapters,
+            },
+            transcript_data=captions, db_conn=db, user_secrets=secrets,
+        )
         if not clips:
             continue
 
-        # Snapshot completed/skipped time ranges & personal notes across ALL old lessons of this source
-        old_rows = db.execute(
-            """
-            SELECT l.id, l.start_sec, l.end_sec, l.status, l.completed_at, l.skipped_at, n.personal_notes
-            FROM lessons l
-            LEFT JOIN notes n ON n.lesson_id = l.id
-            WHERE l.source_id = ? AND l.course_id = ?;
-            """,
-            (sid, course_id),
-        ).fetchall()
+        job = db.execute("SELECT status FROM jobs WHERE id = ?;", (job_id,)).fetchone() if job_id else None
+        if job and job["status"] == "cancelled":
+            break
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE;")
+        seen = {row["title"].casefold() for row in rows if not is_placeholder_lesson_title(row["title"])}
+        chapter_rows: Dict[str, List[sqlite3.Row]] = defaultdict(list)
+        for row in rows:
+            chapter_rows[row["chapter_title"] or ""].append(row)
 
-        completed_ranges: List[Tuple[int, int, Optional[str]]] = []
-        skipped_ranges: List[Tuple[int, int, Optional[str]]] = []
-        personal_notes_ranges: List[Tuple[int, int, str]] = []
-        old_ids: List[str] = []
-        for r in old_rows:
-            old_ids.append(r["id"])
-            rs = int(r["start_sec"] or 0)
-            re_ = int(r["end_sec"] or rs + 600)
-            if r["status"] == "completed":
-                completed_ranges.append((rs, re_, r["completed_at"]))
-            elif r["status"] == "skipped":
-                skipped_ranges.append((rs, re_, r["skipped_at"]))
-            if r["personal_notes"]:
-                personal_notes_ranges.append((rs, re_, r["personal_notes"]))
-
-        # Cleanly replace ALL old clips for this source in one transaction (eliminating duplicate overlapping clips!)
-        if old_ids:
-            ph = ",".join(["?"] * len(old_ids))
-            db.execute(f"DELETE FROM chunks WHERE lesson_id IN ({ph});", old_ids)
-            db.execute(f"DELETE FROM schedule_allocations WHERE lesson_id IN ({ph});", old_ids)
-            db.execute(f"DELETE FROM lessons WHERE id IN ({ph});", old_ids)
-
-        for idx, clip in enumerate(clips):
-            lid = clip.get("id") or str(uuid.uuid4())
-            prio = clip.get("priority_tag") or clip.get("priority") or "core"
-            c_start = int(clip.get("start_sec", 0))
-            c_end = int(clip.get("end_sec", c_start + 600))
-            c_dur = max(60, c_end - c_start)
-            c_title = clip["title"]
-            # Use semantic module_title/chapter_title; never duplicate title verbatim
-            mod_title = (clip.get("module_title") or clip.get("chapter_title") or "").strip()
-            if mod_title.lower() == c_title.lower():
-                mod_title = ""
-
-            # Restore completed/skipped status if >= 60% time overlap with a prior completed/skipped clip
-            restored_status = "not_started"
-            restored_completed_at = None
-            restored_skipped_at = None
-            for cs, ce, cat in completed_ranges:
-                if _overlap_ratio(c_start, c_end, cs, ce) >= 0.60:
-                    restored_status = "completed"
-                    restored_completed_at = cat
-                    break
-            if restored_status == "not_started":
-                for ss, se, sat in skipped_ranges:
-                    if _overlap_ratio(c_start, c_end, ss, se) >= 0.60:
-                        restored_status = "skipped"
-                        restored_skipped_at = sat
-                        break
-
-            db.execute(
-                """
-                INSERT INTO lessons (
-                    id, course_id, source_id, title, summary, video_id, video_url,
-                    start_sec, end_sec, raw_duration_sec, priority, priority_tag,
-                    status, completed_at, skipped_at, order_index, chapter_title,
-                    is_excluded, has_transcript, transcription_status
-                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'completed');
-                """,
-                (
-                    lid, course_id, sid, c_title, vid_id, vid_url,
-                    c_start, c_end, c_dur, prio, prio,
-                    restored_status, restored_completed_at, restored_skipped_at, idx, mod_title,
-                ),
-            )
-
-            # Restore personal notes if overlapping
-            matched_pnotes = [pn for ps, pe, pn in personal_notes_ranges if _overlap_ratio(c_start, c_end, ps, pe) >= 0.5]
-            if matched_pnotes:
+        adopt_ranges = _can_apply_semantic_ranges(db, rows, clips, captions)
+        for position, row in enumerate(rows):
+            start, end = row["start_sec"] or 0, row["end_sec"] or duration
+            if adopt_ranges:
+                matched = clips[position]
+                start, end = matched["start_sec"], matched["end_sec"]
                 db.execute(
-                    """
-                    INSERT INTO notes (id, course_id, lesson_id, content_markdown, personal_notes, is_generated, generation_mode)
-                    VALUES (?, ?, ?, '', ?, 0, 'deterministic');
-                    """,
-                    (str(uuid.uuid4()), course_id, lid, "\n\n".join(matched_pnotes)),
+                    "UPDATE lessons SET start_sec = ?, end_sec = ?, raw_duration_sec = ? WHERE id = ?;",
+                    (start, end, end - start, row["id"]),
                 )
-
-            # Store sliced transcript chunks directly for each new semantic clip
-            clip_chunks = [
-                ch for ch in (transcript_chunks or [])
-                if int(ch.get("start_sec", 0)) >= c_start and int(ch.get("start_sec", 0)) < c_end
+            else:
+                matched = max(clips, key=lambda clip: min(end, clip["end_sec"]) - max(start, clip["start_sec"]))
+            local = chunk_caption_range(caption_words, start, end) if caption_words is not None else [
+                caption for caption in captions or []
+                if start <= int(caption.get("start_sec", 0)) < end
             ]
-            for c_idx, ch in enumerate(clip_chunks):
-                ch_id = f"chk_{uuid.uuid4().hex[:10]}"
+            chapter = row["chapter_title"] or ""
+            chapter_label, source_topics = _chapter_topics(chapter)
+            named_chapter = (
+                bool(chapter_label)
+                and not is_placeholder_lesson_title(chapter_label)
+                and not _PROVISIONAL_MODULE_RE.fullmatch(chapter_label)
+            )
+            if is_placeholder_lesson_title(row["title"]):
+                title = matched["title"]
+                chapter_clips = chapter_rows[chapter]
+                module = chapter_label if named_chapter else matched.get("chapter_title") or chapter_label
+                if matched.get("partition_mode") == "deterministic" and source_topics:
+                    position = chapter_clips.index(row)
+                    low = position * len(source_topics) // len(chapter_clips)
+                    high = max(low + 1, (position + 1) * len(source_topics) // len(chapter_clips))
+                    title = " · ".join(source_topics[low:high][:2])[:110].rstrip()
+                if title.casefold() in seen and local and not source_topics:
+                    title = extract_deterministic_topic_title(local, title, 1)
+                if not is_placeholder_lesson_title(title):
+                    unique = title
+                    ordinal = 2
+                    while unique.casefold() in seen:
+                        unique = f"{title} · {ordinal}"
+                        ordinal += 1
+                    seen.add(unique.casefold())
+                    changed = db.execute(
+                        "UPDATE lessons SET title = ?, chapter_title = COALESCE(NULLIF(?, ''), chapter_title) "
+                        "WHERE id = ? AND title = ?;",
+                        (unique, module, row["id"], row["title"]),
+                    ).rowcount
+                    updated_topics += changed
+                    if changed:
+                        updated_sources.add(source_id)
+            elif named_chapter and chapter_label != chapter:
+                # A lesson may already have a title from its generated notes.
+                # Keep it in the same uploader chapter as its sibling clips.
                 db.execute(
+                    "UPDATE lessons SET chapter_title = ? WHERE id = ? AND chapter_title = ?",
+                    (chapter_label, row["id"], chapter),
+                )
+            if local and db.execute("SELECT 1 FROM lessons WHERE id = ?;", (row["id"],)).fetchone():
+                existing = db.execute(
+                    "SELECT l.transcript_type, COUNT(c.id) FROM lessons l "
+                    "LEFT JOIN chunks c ON c.lesson_id = l.id WHERE l.id = ? GROUP BY l.id;",
+                    (row["id"],),
+                ).fetchone()
+                if existing[1] and existing[0] != "structured_metadata":
+                    continue
+                if existing[0] == "structured_metadata":
+                    db.execute("UPDATE chunks SET content = '', token_count = 0 WHERE lesson_id = ?;", (row["id"],))
+                db.executemany(
                     """
-                    INSERT INTO chunks (id, course_id, source_id, lesson_id, chunk_index, token_count, start_sec, end_sec, content)
+                    INSERT INTO chunks (id, course_id, source_id, lesson_id, chunk_index, token_count,
+                                        start_sec, end_sec, content)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
-                    (
-                        ch_id, course_id, sid, lid, c_idx,
-                        int(ch.get("token_count") or len((ch.get("content") or "").split())),
-                        int(ch.get("start_sec", c_start)),
-                        int(ch.get("end_sec", c_end)),
-                        ch.get("content", ""),
-                    ),
+                    [
+                        (f"chk_{uuid.uuid4().hex[:10]}", course_id, source_id, row["id"], i,
+                         caption.get("token_count") or len((caption.get("content") or "").split()),
+                         caption["start_sec"], min(end, caption["end_sec"]), caption.get("content") or "")
+                        for i, caption in enumerate(local)
+                    ],
+                )
+                db.execute(
+                    "UPDATE lessons SET has_transcript = 1, transcript_type = 'captions', transcription_status = 'completed' WHERE id = ?;",
+                    (row["id"],),
                 )
         db.commit()
-        repartitioned_sources += 1
-        new_topics_count += len(clips)
 
-    # 2. Cluster playlist videos into structured topics only when course has multiple distinct videos
-    distinct_vids_row = db.execute(
-        "SELECT COUNT(DISTINCT video_id) FROM lessons WHERE course_id = ? AND video_id IS NOT NULL AND video_id != '';",
+    playlist_count = sum(rows[0]["source_type"] == "youtube_playlist" for rows in videos.values())
+    cluster_result = cluster_course_topics(db, course_id) if playlist_count > 1 else {}
+
+    existing = db.execute(
+        "SELECT id FROM jobs WHERE course_id = ? AND job_type = 'study_bundle_remaining' "
+        "AND status IN ('queued', 'running') LIMIT 1;",
         (course_id,),
     ).fetchone()
-    distinct_vids = distinct_vids_row[0] if distinct_vids_row else 0
-    if distinct_vids > 1:
-        cluster_res = cluster_course_topics(db, course_id)
-    else:
-        cluster_res = {"clusters_created": 0, "skipped": "single_video_semantic_chapters"}
-
-    # 3. Regenerate schedule deterministically if repartitioned
-    if repartitioned_sources > 0:
-        from backend.routers.schedule import generate_course_schedule
-        try:
-            generate_course_schedule(course_id, db)
-        except Exception as se:
-            logger.warning(f"[SmartPrepare] Schedule regenerate note: {se}")
-
-    # 4. Enqueue background study-bundle generation if not already queued
-    existing_job = db.execute(
-        "SELECT id FROM jobs WHERE course_id = ? AND job_type = 'study_bundle_remaining' AND status IN ('queued', 'running') LIMIT 1;",
-        (course_id,),
-    ).fetchone()
-    if existing_job:
-        bundle_job_id = existing_job["id"]
-    else:
-        bundle_job_id = enqueue_job(db, "study_bundle_remaining", course_id=course_id, payload={"course_id": course_id})
-
+    bundle_job_id = existing["id"] if existing else enqueue_job(
+        db, "study_bundle_remaining", course_id=course_id, payload={"course_id": course_id}, owner_id=owner_id
+    )
     return {
         "course_id": course_id,
-        "repartitioned_sources": repartitioned_sources,
-        "new_semantic_clips": new_topics_count,
-        "topics_clustered": cluster_res.get("topics_created", 0) if isinstance(cluster_res, dict) else 0,
+        "repartitioned_sources": len(updated_sources),
+        "new_semantic_clips": updated_topics,
+        "topics_clustered": cluster_result.get("topics_created", 0),
         "background_job_id": bundle_job_id,
     }

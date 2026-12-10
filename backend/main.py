@@ -20,7 +20,7 @@ logging.basicConfig(
 logger = logging.getLogger("learn_lms")
 
 from contextlib import asynccontextmanager
-from backend.config import BASE_DIR
+from backend.config import BASE_DIR, get_auth_mode
 from backend.deps import CurrentUser, get_current_user
 import os
 from backend.infra.logging_config import install_secret_redaction
@@ -52,11 +52,8 @@ from backend.routers import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    try:
-        from backend.migrations.runner import apply_migrations
-        apply_migrations()
-    except Exception as mig_err:
-        logger.warning(f"[Startup] Migration check warning: {mig_err}")
+    from backend.migrations.runner import apply_migrations
+    apply_migrations()
     try:
         from backend.database import get_db_context
         with get_db_context() as conn:
@@ -114,7 +111,7 @@ app.add_middleware(
 @app.middleware("http")
 async def security_and_logging_middleware(request: Request, call_next):
     start_time = time.time()
-    if os.getenv("RATE_LIMIT_ENABLED", "true" if os.getenv("AUTH_MODE", "local").strip().lower() != "local" else "false").lower() == "true" and request.url.path.startswith("/api/"):
+    if os.getenv("RATE_LIMIT_ENABLED", "true" if get_auth_mode() != "local" else "false").lower() == "true" and request.url.path.startswith("/api/"):
         client_key = request.client.host if request.client else "unknown"
         allowed, retry_after = _rate_limiter.allow(client_key)
         if not allowed:
@@ -128,8 +125,7 @@ async def security_and_logging_middleware(request: Request, call_next):
         duration_ms = round((time.time() - start_time) * 1000, 1)
         if not request.url.path.startswith("/static"):
             code = response.status_code
-            query = f"?{request.url.query}" if request.url.query else ""
-            logger.info(f"{request.method} {request.url.path}{query} -> [{code}] ({duration_ms}ms)")
+            logger.info(f"{request.method} {request.url.path} -> [{code}] ({duration_ms}ms)")
 
         # Security headers
         response.headers["X-Content-Type-Options"] = "nosniff"

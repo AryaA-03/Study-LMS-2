@@ -1,6 +1,6 @@
 """Pydantic schemas for request validation and API responses."""
 
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 # --- Course Schemas ---
@@ -14,19 +14,19 @@ class CourseCreateRequest(BaseModel):
     rest_days: List[str] = Field(default_factory=lambda: ["Sunday"], description="Weekly rest days")
     revision_buffer_days: int = Field(2, ge=0, le=14, description="Days reserved before exam strictly for revision")
     schedule_strategy: str = Field("paced", description="'paced' (Spread to Exam Date) or 'fixed' (Fixed Daily Goal)")
-    num_study_days: Optional[int] = Field(None, ge=1, le=365, description="Number of study days (alternative to target_date)")
+    num_study_days: Optional[int] = Field(default=None, ge=1, le=365, description="Number of study days (alternative to target_date)")
     preferred_daily_minutes: Optional[int] = Field(60, ge=10, le=720, description="Preferred daily study budget in minutes")
 
 class CourseUpdateRequest(BaseModel):
     title: Optional[str] = None
     target_date: Optional[str] = None
-    minutes_per_day: Optional[int] = Field(None, ge=10, le=720)
-    playback_speed: Optional[float] = Field(None, ge=0.5, le=3.0)
+    minutes_per_day: Optional[int] = Field(default=None, ge=10, le=720)
+    playback_speed: Optional[float] = Field(default=None, ge=0.5, le=3.0)
     rest_days: Optional[List[str]] = None
     revision_buffer_days: Optional[int] = Field(None, ge=0, le=14)
     schedule_strategy: Optional[str] = None
-    num_study_days: Optional[int] = Field(None, ge=1, le=365)
-    preferred_daily_minutes: Optional[int] = Field(None, ge=10, le=720)
+    num_study_days: Optional[int] = Field(default=None, ge=1, le=365)
+    preferred_daily_minutes: Optional[int] = Field(default=None, ge=10, le=720)
 
 class CourseResponse(BaseModel):
     id: str
@@ -74,6 +74,12 @@ class SourceResponse(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
     is_approved: bool
     created_at: str
+    already_imported: bool = False
+
+class PendingSourceImport(BaseModel):
+    job_id: str
+    status: Literal["queued"] = "queued"
+
 
 # --- Lesson Schemas ---
 class LessonUpdateRequest(BaseModel):
@@ -167,14 +173,14 @@ class ScheduleResponse(BaseModel):
 # --- Replan, Diff & Undo Schemas ---
 class ReplanRequest(BaseModel):
     mode: str = Field("normal", description="'normal', 'compress', or 'extend'")
-    schedule_strategy: Optional[str] = Field(None, description="'paced' or 'fixed'")
-    minutes_per_day: Optional[int] = Field(None, ge=10, le=720)
-    playback_speed: Optional[float] = Field(None, ge=0.5, le=3.0)
+    schedule_strategy: Optional[str] = Field(default=None, description="'paced' or 'fixed'")
+    minutes_per_day: Optional[int] = Field(default=None, ge=10, le=720)
+    playback_speed: Optional[float] = Field(default=None, ge=0.5, le=3.0)
     rest_days: Optional[List[str]] = None
     target_date: Optional[str] = None
     revision_buffer_days: Optional[int] = None
-    num_study_days: Optional[int] = Field(None, ge=1, le=365)
-    preferred_daily_minutes: Optional[int] = Field(None, ge=10, le=720)
+    num_study_days: Optional[int] = Field(default=None, ge=1, le=365)
+    preferred_daily_minutes: Optional[int] = Field(default=None, ge=10, le=720)
 
 class DiffSummary(BaseModel):
     old_finish_date: Optional[str] = None
@@ -221,8 +227,8 @@ class SystemSettingsResponse(BaseModel):
 class UpdateSettingsRequest(BaseModel):
     active_llm_provider: Optional[str] = None
     cookies_browser: Optional[str] = Field(None, description="Browser name for --cookies-from-browser (e.g. 'chrome', 'firefox', 'safari', 'brave')")
-    minutes_per_day: Optional[int] = Field(None, ge=10, le=720)
-    playback_speed: Optional[float] = Field(None, ge=0.5, le=3.0)
+    minutes_per_day: Optional[int] = Field(default=None, ge=10, le=720)
+    playback_speed: Optional[float] = Field(default=None, ge=0.5, le=3.0)
     rest_days: Optional[List[str]] = None
     revision_buffer_days: Optional[int] = Field(None, ge=0, le=14)
     gemini_model: Optional[str] = None
@@ -277,18 +283,33 @@ class WebSourceImportRequest(BaseModel):
     url: str = Field(..., max_length=2048)
     title: Optional[str] = None
 
+class CourseNoteExcerpt(BaseModel):
+    text: str
+    start_sec: Optional[int] = None
+
+
+class CourseNoteOverview(BaseModel):
+    id: str
+    title: str
+    chapter_title: Optional[str] = None
+    study_notes_markdown: Optional[str] = None
+    excerpts: List[CourseNoteExcerpt] = Field(default_factory=list)
+
+
 class QARequest(BaseModel):
     query: str = Field(..., max_length=4000)
     lesson_id: Optional[str] = None
 
 class CitationItem(BaseModel):
     chunk_id: str
+    lesson_id: Optional[str] = None
     source_title: str
     source_type: str = "youtube_video"
     start_sec: Optional[int] = None
     excerpt: str
 
 class QAResponse(BaseModel):
+    generation_mode: str = "unknown"
     id: str
     course_id: str
     query: str
@@ -298,6 +319,7 @@ class QAResponse(BaseModel):
 # --- Quiz & Mock Exam Schemas ---
 class QuizQuestion(BaseModel):
     id: str
+    topic_name: Optional[str] = None
     chunk_id: str
     lesson_id: Optional[str] = None
     quote: str
@@ -378,6 +400,7 @@ class FlashcardResponse(BaseModel):
     difficulty: float
     reps: int
     source_quote: Optional[str] = None
+    source_timestamp_sec: Optional[int] = None
     intervals: Dict[int, str] = Field(default_factory=dict)
 
 class FlashcardReviewRequest(BaseModel):
@@ -388,6 +411,7 @@ class FlashcardReviewResponse(BaseModel):
     next_interval_str: str
 
 class FlashcardCountsResponse(BaseModel):
+    target_retention: float = 0.90
     total: int
     due: int
     new: int
@@ -419,6 +443,7 @@ class PYQUploadResponse(BaseModel):
 
 # --- Cram Sheet Schemas ---
 class CramSheetGenerateRequest(BaseModel):
+    video_id: Optional[str] = None
     force_refresh: bool = False
     full_syllabus: bool = False
     source_id: Optional[str] = None

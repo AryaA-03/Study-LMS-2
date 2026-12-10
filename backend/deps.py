@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import sqlite3
 import time
@@ -19,6 +20,7 @@ from typing import Any, Dict, Optional
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from backend.config import get_auth_mode
 from backend.database import get_db
 
 _bearer = HTTPBearer(auto_error=False)
@@ -50,16 +52,16 @@ def _verify_hs256_jwt(token: str, secret: str) -> Dict[str, Any]:
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid JWT header")
 
-    if header.get("alg") != "HS256":
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
         raise HTTPException(status_code=401, detail="Unsupported JWT algorithm")
 
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    expected_sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
     try:
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
         actual_sig = _b64url_decode(sig_b64)
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token signature encoding")
 
+    expected_sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
     if not hmac.compare_digest(expected_sig, actual_sig):
         raise HTTPException(status_code=401, detail="Invalid token signature")
 
@@ -68,18 +70,23 @@ def _verify_hs256_jwt(token: str, secret: str) -> Dict[str, Any]:
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token payload")
 
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=401, detail="Invalid JWT payload")
+
     now = time.time()
     exp = payload.get("exp")
-    if exp is None or not isinstance(exp, (int, float)):
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or (isinstance(exp, float) and not math.isfinite(exp)):
         raise HTTPException(status_code=401, detail="Token missing required exp claim")
-    if now > float(exp):
+    if now >= exp:
         raise HTTPException(status_code=401, detail="Token expired")
 
     nbf = payload.get("nbf")
-    if nbf is not None and isinstance(nbf, (int, float)) and now < float(nbf) - 5:
+    if nbf is not None and (
+        type(nbf) not in (int, float) or (isinstance(nbf, float) and not math.isfinite(nbf)) or now + 5 < nbf
+    ):
         raise HTTPException(status_code=401, detail="Token not yet valid")
 
-    if not payload.get("sub"):
+    if not isinstance(payload.get("sub"), str) or not payload["sub"].strip():
         raise HTTPException(status_code=401, detail="Token missing subject claim")
 
     expected_aud = os.getenv("SUPABASE_JWT_AUD", "").strip()
@@ -100,7 +107,7 @@ def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ) -> CurrentUser:
     """Resolve authenticated user; zero-friction 'local' user in AUTH_MODE=local."""
-    auth_mode = os.getenv("AUTH_MODE", "local").strip().lower()
+    auth_mode = get_auth_mode()
     if auth_mode == "local":
         return CurrentUser(id="local", email=None, auth_mode="local")
 
@@ -123,7 +130,7 @@ def get_current_user(
 
 def require_local_admin(request: Request) -> None:
     """Restrict host-level operations (.env keys, pip update, raw DB backup/restore) to local mode + loopback."""
-    auth_mode = os.getenv("AUTH_MODE", "local").strip().lower()
+    auth_mode = get_auth_mode()
     if auth_mode != "local":
         raise HTTPException(
             status_code=403,

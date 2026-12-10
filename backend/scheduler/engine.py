@@ -571,7 +571,7 @@ def repack_schedule(
     num_study_days = config.get("num_study_days") or config.get("study_days")
     if num_study_days is not None and int(num_study_days) > 0:
         num_days = int(num_study_days)
-        study_dates = []
+        study_dates: List[date] = []
         d = today
         while len(study_dates) < num_days:
             if not is_rest_day(d, rest_days):

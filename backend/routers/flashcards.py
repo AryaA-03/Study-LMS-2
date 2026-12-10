@@ -16,6 +16,7 @@ from backend.models.schemas import (
     FlashcardCountsResponse,
 )
 from backend.services.fsrs_engine import (
+    calculate_target_retention,
     create_flashcard,
     review_flashcard,
     get_due_flashcards,
@@ -49,7 +50,8 @@ def get_counts(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    return get_flashcard_counts(conn=db, course_id=course_id)
+    return {**get_flashcard_counts(conn=db, course_id=course_id),
+            "target_retention": calculate_target_retention(course["target_date"])}
 
 
 @router.get("", response_model=List[FlashcardResponse])
@@ -63,16 +65,14 @@ def list_all_flashcards(
     """Retrieve all flashcards in a course (or only due cards when due_only=true)."""
     if due_only:
         return get_due_flashcards(conn=db, course_id=course_id, lesson_id=lesson_id, as_of=None, limit=limit)
-    if lesson_id:
-        rows = db.execute(
-            "SELECT * FROM flashcards WHERE course_id = ? AND lesson_id = ? ORDER BY due_date ASC LIMIT ?;",
-            (course_id, lesson_id, limit),
-        ).fetchall()
-    else:
-        rows = db.execute(
-            "SELECT * FROM flashcards WHERE course_id = ? ORDER BY due_date ASC LIMIT ?;",
-            (course_id, limit),
-        ).fetchall()
+    rows = db.execute(
+        """
+        SELECT f.*, c.start_sec AS source_timestamp_sec FROM flashcards f
+        LEFT JOIN chunks c ON c.id = f.chunk_id AND c.course_id = f.course_id AND c.lesson_id = f.lesson_id
+        WHERE f.course_id = ? AND (? IS NULL OR f.lesson_id = ?) ORDER BY f.due_date ASC LIMIT ?
+        """,
+        (course_id, lesson_id, lesson_id, limit),
+    ).fetchall()
     state_map = {0: "New", 1: "Learning", 2: "Review", 3: "Relearning"}
     result = []
     for r in rows:

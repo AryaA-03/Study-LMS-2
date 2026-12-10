@@ -26,6 +26,10 @@ async def ask_question(
     if not cur.fetchone():
         raise HTTPException(status_code=404, detail="Course not found")
 
+    if req.lesson_id and not cur.execute(
+        "SELECT 1 FROM lessons WHERE id = ? AND course_id = ?;", (req.lesson_id, course_id)
+    ).fetchone():
+        raise HTTPException(status_code=404, detail="Lesson not found")
     result = await answer_course_question(db, course_id, req.query, lesson_id=req.lesson_id)
     return result
 

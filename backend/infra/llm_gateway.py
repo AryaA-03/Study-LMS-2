@@ -1,6 +1,9 @@
 """Unified async LLM Gateway with pooled HTTP client, per-provider RPM pacer, 429 retry/backoff, and Ollama support."""
 
 import asyncio
+import json
+import sys
+from pathlib import Path
 import logging
 import os
 import random
@@ -9,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-from backend.config import get_settings
+from backend.config import ENV_VARS, get_auth_mode, get_settings
 from backend.infra.net_guard import validate_ollama_url, validate_public_url
 
 logger = logging.getLogger("learn_lms.llm_gateway")
@@ -51,6 +54,51 @@ class _ProviderPacer:
             self._last_call[provider] = time.monotonic()
 
 
+def has_configured_llm(user_secrets: Optional[Dict[str, str]] = None) -> bool:
+    settings = get_settings()
+    return bool(
+        user_secrets or settings.GEMINI_API_KEY or settings.GROQ_API_KEY or settings.OPENROUTER_API_KEY
+        or get_auth_mode() == "local" and (
+            settings.ACTIVE_LLM_PROVIDER in ("ollama", "apple")
+            or os.getenv("OLLAMA_BASE_URL") or ENV_VARS.get("OLLAMA_BASE_URL")
+        )
+    )
+
+
+async def _generate_with_apple(prompt: str, instructions: Optional[str], temperature: float, max_tokens: int, grounded_qa: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    if sys.platform != "darwin":
+        return None, None
+    cache = get_settings().DATA_DIR / "swift-module-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    helper = Path(__file__).with_name("apple_inference.swift")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/bin/swift", "-module-cache-path", str(cache), str(helper),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return None, None
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(json.dumps({
+            "prompt": prompt, "instructions": instructions, "temperature": temperature,
+            "maxTokens": min(max_tokens, 1400), "groundedQA": grounded_qa,
+        }).encode()), timeout=55)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    try:
+        answer = json.loads(output)
+    except ValueError:
+        return None, None
+    return (answer, "apple:foundation-model") if isinstance(answer, str) and answer.strip() else (None, None)
+
+
 class LLMGateway:
     """Single entry point for all LLM completions across Gemini, Groq, OpenRouter, and Ollama."""
 
@@ -87,7 +135,8 @@ class LLMGateway:
         for attempt in range(retries):
             await self._pacer.wait(provider)
             try:
-                resp = await client.post(url, json=payload, headers=headers)
+                async with asyncio.timeout(self.timeout):
+                    resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code not in RETRYABLE_STATUSES:
                     return resp
                 if resp.status_code == 429 and has_fallback:
@@ -103,9 +152,11 @@ class LLMGateway:
                     await asyncio.sleep(delay)
                 else:
                     return resp
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+            except (TimeoutError, httpx.TimeoutException):
+                raise
+            except httpx.TransportError as exc:
                 last_exc = exc
-                if attempt < self.max_retries - 1:
+                if attempt < retries - 1:
                     await asyncio.sleep(min(2**attempt, 8.0))
                 else:
                     raise
@@ -121,6 +172,9 @@ class LLMGateway:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         user_secrets: Optional[Dict[str, str]] = None,
+        grounded_qa: bool = False,
+        direct_response: bool = False,
+        only_provider: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Try configured providers in priority order: Gemini -> Groq -> OpenRouter -> Ollama.
 
@@ -134,12 +188,18 @@ class LLMGateway:
         openrouter_key = sec.get("openrouter") or s.OPENROUTER_API_KEY
         ollama_raw = sec.get("ollama_base_url") or s.OLLAMA_BASE_URL
 
-        client = self._get_client()
         active_provider = (s.ACTIVE_LLM_PROVIDER or "auto").lower()
         provider_order = ["gemini", "groq", "openrouter", "ollama"]
+        if only_provider is None and active_provider == "apple" and get_auth_mode() == "local":
+            if json_mode:
+                system_instruction = (system_instruction or "") + "\nReturn valid JSON only."
+            return await _generate_with_apple(prompt, system_instruction, temperature, max_tokens, grounded_qa)
+        client = self._get_client()
         if active_provider in provider_order:
             provider_order.remove(active_provider)
             provider_order.insert(0, active_provider)
+        if only_provider is not None:
+            provider_order = [provider for provider in provider_order if provider == only_provider]
 
         for provider in provider_order:
             # 1. Gemini
@@ -165,7 +225,7 @@ class LLMGateway:
                     if resp.status_code == 200:
                         data = resp.json()
                         candidates = data.get("candidates") or []
-                        if candidates:
+                        if candidates and candidates[0].get("finishReason") in (None, "STOP"):
                             parts = candidates[0].get("content", {}).get("parts") or []
                             if parts and parts[0].get("text"):
                                 return parts[0]["text"], f"gemini:{model}"
@@ -198,7 +258,7 @@ class LLMGateway:
                     )
                     if resp.status_code == 200:
                         choices = resp.json().get("choices") or []
-                        if choices and choices[0].get("message", {}).get("content"):
+                        if choices and choices[0].get("finish_reason") in (None, "stop") and choices[0].get("message", {}).get("content"):
                             return choices[0]["message"]["content"], f"groq:{model}"
                 except Exception as exc:
                     logger.warning(f"Groq call failed ({type(exc).__name__})")
@@ -220,6 +280,10 @@ class LLMGateway:
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 }
+                if direct_response and model == "nvidia/nemotron-3.5-super-vl:free":
+                    body["reasoning"] = {"enabled": False}
+                    if json_mode:
+                        body["response_format"] = {"type": "json_object"}
                 try:
                     resp = await self._post_with_retry(
                         client,
@@ -230,16 +294,16 @@ class LLMGateway:
                     )
                     if resp.status_code == 200:
                         choices = resp.json().get("choices") or []
-                        if choices:
+                        if choices and choices[0].get("finish_reason") in (None, "stop"):
                             msg = choices[0].get("message") or {}
-                            text = msg.get("content") or msg.get("reasoning")
+                            text = msg.get("content")
                             if text:
                                 return text, f"openrouter:{model}"
                 except Exception as exc:
                     logger.warning(f"OpenRouter call failed ({type(exc).__name__})")
 
             # 4. Ollama
-            elif provider == "ollama" and ollama_raw and os.getenv("AUTH_MODE", "local").strip().lower() == "local":
+            elif provider == "ollama" and ollama_raw and get_auth_mode() == "local":
                 try:
                     ollama_base = validate_ollama_url(ollama_raw, auth_mode="local")
                     model = s.OLLAMA_MODEL
@@ -247,13 +311,15 @@ class LLMGateway:
                     if system_instruction:
                         messages.append({"role": "system", "content": system_instruction})
                     messages.append({"role": "user", "content": prompt})
-                    body = {"model": model, "messages": messages, "stream": False}
+                    body = {"model": model, "messages": messages, "stream": False, "options": {"num_predict": max_tokens}}
                     if json_mode:
                         body["format"] = "json"
-                    resp = await client.post(f"{ollama_base}/api/chat", json=body, timeout=15.0)
+                    async with asyncio.timeout(min(self.timeout, 15.0)):
+                        resp = await client.post(f"{ollama_base}/api/chat", json=body, timeout=15.0)
                     if resp.status_code == 200:
-                        msg = resp.json().get("message", {}).get("content")
-                        if msg:
+                        data = resp.json()
+                        msg = data.get("message", {}).get("content")
+                        if msg and data.get("done_reason") in (None, "stop"):
                             return msg, f"ollama:{model}"
                 except Exception:
                     pass

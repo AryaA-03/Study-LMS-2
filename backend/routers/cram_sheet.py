@@ -34,6 +34,7 @@ async def generate_cram_sheet(
         full_syllabus=payload.full_syllabus,
         source_id=payload.source_id,
         chapter_title=payload.chapter_title,
+        video_id=payload.video_id,
     )
     return sheet
 
@@ -63,6 +64,7 @@ async def get_cram_sheet(
     course_id: str,
     source_id: Optional[str] = None,
     chapter_title: Optional[str] = None,
+    video_id: Optional[str] = None,
     db: sqlite3.Connection = Depends(get_db)
 ):
     """Retrieves the current course Cram Sheet, generating one if not yet present."""
@@ -72,7 +74,7 @@ async def get_cram_sheet(
         raise HTTPException(status_code=404, detail="Course not found")
 
     sheet = await get_or_create_cram_sheet(
-        db, course_id=course_id, force_refresh=False, source_id=source_id, chapter_title=chapter_title
+        db, course_id=course_id, force_refresh=False, source_id=source_id, chapter_title=chapter_title, video_id=video_id
     )
     return sheet
 
@@ -90,7 +92,7 @@ def download_cram_sheet_markdown(
         raise HTTPException(status_code=404, detail="Course not found")
 
     title = c_row[0] or "Course"
-    safe_title = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in title)
+    safe_title = "".join(c if (c.isascii() and c.isalnum()) or c in ("-", "_") else "_" for c in title)
 
     cur.execute("SELECT content_markdown FROM cram_sheets WHERE course_id = ?;", (course_id,))
     sheet_row = cur.fetchone()

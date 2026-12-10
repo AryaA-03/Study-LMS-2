@@ -182,9 +182,7 @@ def test_full_m1_core_pipeline(test_setup):
 
 
 def test_source_confirmation_background_notes(test_setup):
-    """Verify that confirming sources triggers pregenerate_initial_notes in background,
-    generating notes for the first 3 lessons in order_index ASC without touching later lessons.
-    """
+    """Verify source confirmation persists a background job and the first lesson opens immediately."""
     client, tmp_db_path = test_setup
 
     # 1. Create a course
@@ -245,22 +243,11 @@ def test_source_confirmation_background_notes(test_setup):
     assert resp_confirm.status_code == 200
     assert len(resp_confirm.json()) == 1
 
-    # 4. Check that notes were pre-generated for the first 3 lessons (order_index 0, 1, 2)
-    conn = init_connection(tmp_db_path)
-    notes_rows = conn.execute(
-        "SELECT lesson_id, is_generated, content_markdown FROM notes WHERE course_id = ? ORDER BY lesson_id;",
-        (course_id,),
-    ).fetchall()
-    conn.close()
-
-    generated_lesson_ids = {r["lesson_id"] for r in notes_rows if r["is_generated"] == 1 and r["content_markdown"]}
-    assert "les-ml-0" in generated_lesson_ids
-    assert "les-ml-1" in generated_lesson_ids
-    assert "les-ml-2" in generated_lesson_ids
-
-    # Lessons 3 and 4 should NOT have pre-generated notes
-    assert "les-ml-3" not in generated_lesson_ids
-    assert "les-ml-4" not in generated_lesson_ids
+    jobs = client.get(f"/api/jobs?course_id={course_id}").json()["jobs"]
+    assert any(job["job_type"] == "smart_prepare" and job["status"] == "queued" for job in jobs)
+    notes_response = client.get("/api/lessons/les-ml-0/notes")
+    assert notes_response.status_code == 200
+    assert "Key concepts of Machine Learning topic 0" in notes_response.json()["content_markdown"]
 
 
 def test_replan_course_schedule_and_trigger_reflow(test_setup):

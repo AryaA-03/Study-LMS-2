@@ -17,7 +17,9 @@ from fastapi.responses import FileResponse
 from backend.database import get_db
 from backend.deps import get_current_user, require_local_admin
 from backend.infra.net_guard import validate_public_url
-from backend.config import DATA_DIR, DB_PATH, TIMEZONE_STR, ENV_VARS, get_settings, update_env_file
+from backend import config
+from backend.infra.llm_gateway import _generate_with_apple
+from backend.config import TIMEZONE_STR, get_auth_mode, get_settings, update_env_file
 import json
 from backend.models.schemas import SystemSettingsResponse, UpdateSettingsRequest, TestConnectionRequest, TestConnectionResponse
 from backend.services.youtube import get_ytdlp_version, update_ytdlp_package
@@ -45,9 +47,9 @@ def get_system_settings(db: sqlite3.Connection = Depends(get_db)):
     cookies_browser = cookie_row["value"] if cookie_row else None
 
     # Disk usage
-    db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
-    transcripts_dir = DATA_DIR / "transcripts"
-    screenshots_dir = DATA_DIR / "screenshots"
+    db_size = config.DB_PATH.stat().st_size if config.DB_PATH.exists() else 0
+    transcripts_dir = config.DATA_DIR / "transcripts"
+    screenshots_dir = config.DATA_DIR / "screenshots"
 
     transcripts_size = get_dir_size(transcripts_dir)
     screenshots_size = get_dir_size(screenshots_dir)
@@ -77,21 +79,21 @@ def get_system_settings(db: sqlite3.Connection = Depends(get_db)):
         ytdlp_version=get_ytdlp_version(),
         cookies_browser=cookies_browser,
         timezone=TIMEZONE_STR,
-        data_dir=str(DATA_DIR),
+        data_dir=str(config.DATA_DIR),
         db_size_bytes=db_size,
         transcripts_size_bytes=transcripts_size,
         screenshots_size_bytes=screenshots_size,
-        active_llm_provider=ENV_VARS.get("ACTIVE_LLM_PROVIDER", "auto"),
+        active_llm_provider=cfg.ACTIVE_LLM_PROVIDER,
         has_gemini_key=has_gemini,
         has_groq_key=has_groq,
         has_openrouter_key=has_openrouter,
         has_ollama=has_ollama,
-        gemini_model=ENV_VARS.get("GEMINI_MODEL", "gemini-2.5-flash"),
-        groq_model=ENV_VARS.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-        openrouter_model=ENV_VARS.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
-        openrouter_base_url=ENV_VARS.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-        ollama_base_url=ENV_VARS.get("OLLAMA_BASE_URL", "http://localhost:11434"),
-        ollama_model=ENV_VARS.get("OLLAMA_MODEL", "llama3.2"),
+        gemini_model=config.ENV_VARS.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        groq_model=config.ENV_VARS.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        openrouter_model=config.ENV_VARS.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+        openrouter_base_url=config.ENV_VARS.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+        ollama_base_url=config.ENV_VARS.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+        ollama_model=config.ENV_VARS.get("OLLAMA_MODEL", "llama3.2"),
         default_minutes_per_day=min_day,
         default_playback_speed=speed,
         default_rest_days=rest_days,
@@ -167,7 +169,7 @@ def update_settings(
         try:
             env_updates["OLLAMA_BASE_URL"] = validate_ollama_url(
                 req.ollama_base_url.strip(),
-                auth_mode=os.getenv("AUTH_MODE", "local"),
+                auth_mode=get_auth_mode(),
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=f"Invalid Ollama base URL: {ve}")
@@ -184,6 +186,15 @@ def update_settings(
 async def test_connection(req: TestConnectionRequest):
     """Tests real connectivity to the configured LLM provider by making a lightweight HTTP call."""
     provider = req.provider.lower()
+
+    if provider == "apple":
+        if get_auth_mode() != "local":
+            return TestConnectionResponse(success=False, provider="apple", message="Apple Intelligence is local only.")
+        answer, model = await _generate_with_apple("Say ready in one word.", None, 0.1, 24)
+        return TestConnectionResponse(success=bool(answer and model), provider="apple", message=(
+            "On-device Apple inference responded." if answer and model else
+            "Apple Intelligence did not respond. Check macOS, Apple Intelligence, and Xcode Command Line Tools."
+        ))
 
     cfg = get_settings()
     if provider == "gemini":
@@ -203,7 +214,7 @@ async def test_connection(req: TestConnectionRequest):
                 if r.status_code == 200:
                     return TestConnectionResponse(
                         success=True, provider="gemini",
-                        message=f"Connection verified: Google Gemini API responded successfully ({req.model or cfg.GEMINI_MODEL} ready)."
+                        message="Gemini model list responded successfully. This verifies the metadata connection."
                     )
                 elif r.status_code == 400:
                     return TestConnectionResponse(
@@ -219,7 +230,7 @@ async def test_connection(req: TestConnectionRequest):
         except Exception as e:
             return TestConnectionResponse(
                 success=False, provider="gemini",
-                message=f"Could not reach Gemini API: {e}",
+                message=f"Could not reach Gemini API ({type(e).__name__}).",
                 guide="Check your internet connection and API key."
             )
 
@@ -286,7 +297,7 @@ async def test_connection(req: TestConnectionRequest):
     elif provider == "ollama":
         raw_ollama = req.base_url or cfg.OLLAMA_BASE_URL or "http://localhost:11434"
         try:
-            base_url = validate_ollama_url(raw_ollama, auth_mode=os.getenv("AUTH_MODE", "local"))
+            base_url = validate_ollama_url(raw_ollama, auth_mode=get_auth_mode())
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
         try:
@@ -318,9 +329,9 @@ def cleanup_cache(db: sqlite3.Connection = Depends(get_db)):
     """Cleans cached transcripts, captions, screenshots (synced with SQLite), and expired LLM cache."""
     from backend.services.llm_cache import prune_expired_cache
 
-    transcripts_dir = DATA_DIR / "transcripts"
-    screenshots_dir = DATA_DIR / "screenshots"
-    captions_cache_dir = DATA_DIR / "cache" / "captions"
+    transcripts_dir = config.DATA_DIR / "transcripts"
+    screenshots_dir = config.DATA_DIR / "screenshots"
+    captions_cache_dir = config.DATA_DIR / "cache" / "captions"
 
     cleaned_bytes = 0
     for directory in [transcripts_dir, screenshots_dir, captions_cache_dir]:
@@ -361,7 +372,7 @@ def update_api_keys(keys: Dict[str, str]):
         try:
             filtered_updates["OLLAMA_BASE_URL"] = validate_ollama_url(
                 filtered_updates["OLLAMA_BASE_URL"].strip(),
-                auth_mode=os.getenv("AUTH_MODE", "local"),
+                auth_mode=get_auth_mode(),
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=f"Invalid Ollama base URL: {ve}")
@@ -385,17 +396,17 @@ def download_sqlite_backup(request: Request):
             status_code=403,
             detail="Database backup is only accessible from localhost."
         )
-    if not DB_PATH.exists():
+    if not config.DB_PATH.exists():
         raise HTTPException(status_code=404, detail="Database file not found")
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     tmp_fd, tmp_backup = tempfile.mkstemp(prefix="learn_lms_backup_", suffix=".db")
     os.close(tmp_fd)
-    create_verified_online_backup(DB_PATH, Path(tmp_backup))
+    create_verified_online_backup(config.DB_PATH, Path(tmp_backup))
     return FileResponse(
         path=tmp_backup,
         filename=f"learn_lms_backup_{ts}.db",
         media_type="application/vnd.sqlite3",
-        background=BackgroundTask(lambda p=tmp_backup: os.path.exists(p) and os.unlink(p)),
+        background=BackgroundTask(Path(tmp_backup).unlink, missing_ok=True),
     )
 
 
@@ -403,12 +414,12 @@ def download_sqlite_backup(request: Request):
 def vacuum_database(db: sqlite3.Connection = Depends(get_db)):
     """Runs SQLite VACUUM to reclaim free space on disk."""
     try:
-        vconn = sqlite3.connect(str(DB_PATH), isolation_level=None, timeout=60.0)
+        vconn = sqlite3.connect(str(config.DB_PATH), isolation_level=None, timeout=60.0)
         try:
             vconn.execute("VACUUM;")
         finally:
             vconn.close()
-        db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+        db_size = config.DB_PATH.stat().st_size if config.DB_PATH.exists() else 0
         return {
             "success": True,
             "message": "Database vacuumed successfully.",
@@ -451,15 +462,15 @@ async def restore_sqlite_backup(request: Request, file: UploadFile = File(...)):
         from backend.migrations.runner import apply_migrations
         apply_migrations(Path(tmp_path))
 
-        if DB_PATH.exists():
-            cur_conn = sqlite3.connect(str(DB_PATH))
+        if config.DB_PATH.exists():
+            cur_conn = sqlite3.connect(str(config.DB_PATH))
             try:
                 ver = get_current_schema_version(cur_conn)
             finally:
                 cur_conn.close()
-            backup_db_before_migration(DB_PATH, ver)
+            backup_db_before_migration(config.DB_PATH, ver)
 
-        create_verified_online_backup(Path(tmp_path), DB_PATH)
+        create_verified_online_backup(Path(tmp_path), config.DB_PATH)
         return {"success": True, "message": "Database restored and verified successfully."}
     finally:
         if os.path.exists(tmp_path):

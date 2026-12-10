@@ -15,7 +15,7 @@ export const TimestampInsertButton: React.FC<{
       title={`Insert current video timestamp ${pill}`}
       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
     >
-      <Clock className="h-3.5 w-3.5 text-[var(--accent)]" />
+      <Clock className="h-3.5 w-3.5 text-[var(--accent-text)]" />
       {label || `Insert ${pill}`}
     </button>
   );

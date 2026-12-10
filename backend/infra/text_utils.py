@@ -2,7 +2,7 @@
 
 import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, Iterator, List
 
 
 def format_timestamp(seconds: int | float | None) -> str:
@@ -62,3 +62,28 @@ def chunk_text(text: str, target_words: int = 300, overlap_words: int = 40) -> L
         if start + target_words >= len(words):
             break
     return chunks
+
+
+def batch_text(blocks: Iterable[str], limit: int) -> Iterator[str]:
+    """Yield bounded prompt batches while retaining all source text."""
+    batch = ""
+    for block in blocks:
+        remaining = block.strip()
+        while remaining:
+            space = limit - len(batch) - (2 if batch else 0)
+            if len(remaining) <= space:
+                batch = f"{batch}\n\n{remaining}" if batch else remaining
+                break
+            if batch:
+                yield batch
+                batch = ""
+                continue
+            cut = remaining.rfind("\n", limit // 2, limit)
+            if cut == -1:
+                cut = remaining.rfind(" ", limit // 2, limit)
+            if cut == -1:
+                cut = limit
+            yield remaining[:cut]
+            remaining = remaining[cut:].lstrip()
+    if batch:
+        yield batch

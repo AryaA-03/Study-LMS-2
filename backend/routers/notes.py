@@ -27,16 +27,7 @@ async def get_lesson_notes(
         raise HTTPException(status_code=404, detail="Lesson not found")
 
     course_id = row[0]
-    result = await get_or_generate_lesson_notes(db, course_id, lesson_id, force_regenerate=False)
-    return {
-        "id": result.get("id", ""),
-        "course_id": course_id,
-        "lesson_id": lesson_id,
-        "content_markdown": result.get("content_markdown", ""),
-        "personal_notes": result.get("personal_notes", ""),
-        "is_generated": result.get("is_generated", 1),
-        "updated_at": result.get("updated_at")
-    }
+    return await get_or_generate_lesson_notes(db, course_id, lesson_id, force_regenerate=False)
 
 
 @router.post("/{lesson_id}/notes/regenerate", response_model=NoteResponse, dependencies=[Depends(require_lesson_owner)])
@@ -52,16 +43,7 @@ async def regenerate_lesson_notes(
         raise HTTPException(status_code=404, detail="Lesson not found")
 
     course_id = row[0]
-    result = await get_or_generate_lesson_notes(db, course_id, lesson_id, force_regenerate=True)
-    return {
-        "id": result.get("id", ""),
-        "course_id": course_id,
-        "lesson_id": lesson_id,
-        "content_markdown": result.get("content_markdown", ""),
-        "personal_notes": result.get("personal_notes", ""),
-        "is_generated": result.get("is_generated", 1),
-        "updated_at": result.get("updated_at")
-    }
+    return await get_or_generate_lesson_notes(db, course_id, lesson_id, force_regenerate=True)
 
 
 @router.put("/{lesson_id}/notes/personal", dependencies=[Depends(require_lesson_owner)])
@@ -102,10 +84,10 @@ def update_full_notes(
     existing = cur.fetchone()
 
     if existing:
-        updates = []
+        updates: list[str] = []
         params = []
         if content_md is not None:
-            updates.append("content_markdown = ?")
+            updates.extend(("content_markdown = ?", "is_generated = 0"))
             params.append(content_md)
         if personal_md is not None:
             updates.append("personal_notes = ?")
@@ -124,7 +106,7 @@ def update_full_notes(
         )
         db.commit()
 
-    cur.execute("SELECT id, content_markdown, personal_notes, is_generated, updated_at FROM notes WHERE lesson_id = ? ORDER BY updated_at DESC LIMIT 1;", (lesson_id,))
+    cur.execute("SELECT id, content_markdown, personal_notes, is_generated, updated_at, generation_mode FROM notes WHERE lesson_id = ? ORDER BY updated_at DESC LIMIT 1;", (lesson_id,))
     saved_note = cur.fetchone()
     return {
         "id": saved_note[0],
@@ -134,4 +116,5 @@ def update_full_notes(
         "personal_notes": saved_note[2] or "",
         "is_generated": saved_note[3],
         "updated_at": saved_note[4],
+        "generation_mode": saved_note[5],
     }

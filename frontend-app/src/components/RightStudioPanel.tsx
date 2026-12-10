@@ -34,24 +34,25 @@ export type StudioTab = 'notes' | 'quiz' | 'flashcards' | 'ask' | 'pyqs';
 interface RightStudioPanelProps {
   courseId: string;
   activeLesson: Lesson | null;
+  lessons: Lesson[];
   activeTab: StudioTab;
   onTabChange: (tab: StudioTab) => void;
   width: number;
   personalNotes: string;
   onSavePersonalNotes: (text: string) => Promise<void>;
   onAppendToPersonalNotes: (snippet: string) => Promise<void>;
-  onSeekTimestamp: (sec: number) => void;
+  onSeekTimestamp: (sec: number, lessonId?: string) => void;
   externalAskPrompt: { text: string; ts: number } | null;
+  onAskPromptHandled: () => void;
   onScheduleChanged: () => void;
   onToast: (msg: string) => void;
   currentTimeSec?: number;
-  expanded?: boolean;
-  onToggleExpand?: () => void;
 }
 
 export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   courseId,
   activeLesson,
+  lessons,
   activeTab,
   onTabChange,
   width,
@@ -60,11 +61,10 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   onAppendToPersonalNotes,
   onSeekTimestamp,
   externalAskPrompt,
+  onAskPromptHandled,
   onScheduleChanged,
   onToast,
   currentTimeSec = 0,
-  expanded = false,
-  onToggleExpand,
 }) => {
   // My Notes state
   const [myNotesDraft, setMyNotesDraft] = useState(personalNotes);
@@ -86,6 +86,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   // Flashcards state (moved right here to the Right Studio!)
   const [cards, setCards] = useState<Flashcard[]>([]);
   const [dueOnly, setDueOnly] = useState(false);
+  const [retention, setRetention] = useState<number | null>(null);
   const [cardIndex, setCardIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [cardsLoading, setCardsLoading] = useState(false);
@@ -121,18 +122,20 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   useEffect(() => {
     if (!externalAskPrompt?.text) return;
     onTabChange('ask');
-    handleAskAI(`Explain this simply with an example: "${externalAskPrompt.text}"`);
+    setQaScope('lesson');
+    handleAskAI(`Explain this simply with an example: "${externalAskPrompt.text}"`, 'lesson');
+    onAskPromptHandled();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalAskPrompt?.ts]);
 
   // Load flashcards when tab active or course/filter changes
-  const refreshCards = async () => {
+  const refreshCards = async (selectedId?: string) => {
     if (!courseId) return;
     setCardsLoading(true);
     try {
       const list = await api.listFlashcards(courseId, dueOnly);
       setCards(list || []);
-      setCardIndex(0);
+      setCardIndex(Math.max(0, list.findIndex((card) => card.id === selectedId)));
       setFlipped(false);
     } catch {
       // ignore
@@ -172,6 +175,15 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
   const autoGenQuizRef = useRef<string | null>(null);
   const autoGenCardsRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'flashcards') return;
+    let current = true;
+    api.flashcardCounts(courseId).then((counts) => {
+      if (current) setRetention(counts.target_retention);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [activeTab, courseId]);
 
   // Reset quiz when lesson changes
   useEffect(() => {
@@ -224,18 +236,20 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
     try {
       await onSavePersonalNotes(myNotesDraft);
       onToast('Saved personal notes');
+    } catch (error: any) {
+      onToast(`Could not save personal notes: ${error.message}`);
     } finally {
       setSavingNotes(false);
     }
   };
 
-  const handleAskAI = async (customPrompt?: string) => {
+  const handleAskAI = async (customPrompt?: string, scope = qaScope) => {
     const q = (customPrompt ?? qaInput).trim();
     if (!q || !courseId) return;
     setAskingAi(true);
     if (!customPrompt) setQaInput('');
     try {
-      const res = await api.askQuestion(courseId, q, qaScope, activeLesson?.id);
+      const res = await api.askQuestion(courseId, q, scope, activeLesson?.id);
       setQaHistory((prev) => [res, ...prev]);
     } catch (e: any) {
       onToast(`Ask AI error: ${e.message}`);
@@ -285,7 +299,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
     setCardsLoading(true);
     try {
       const created = await api.generateLessonFlashcards(courseId, activeLesson.id);
-      onToast(`Generated ${created.length} flashcards for this lesson`);
+      onToast(created.length ? `${created.length} flashcards available for this lesson` : 'No source material for flashcards yet');
       await refreshCards();
     } catch (e: any) {
       onToast(`Flashcard error: ${e.message}`);
@@ -313,6 +327,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
   const handleCreateCard = async () => {
     if (!newFront.trim() || !newBack.trim()) return;
+    let selectedId = editingCardId ?? undefined;
     try {
       if (editingCardId) {
         await api.updateFlashcard(courseId, editingCardId, {
@@ -321,18 +336,19 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
         });
         onToast('Flashcard updated');
       } else {
-        await api.createFlashcard(courseId, {
+        const created = await api.createFlashcard(courseId, {
           front: newFront.trim(),
           back: newBack.trim(),
           lesson_id: activeLesson?.id,
         });
+        selectedId = created.id;
         onToast('Flashcard created');
       }
       setNewFront('');
       setNewBack('');
       setEditingCardId(null);
       setShowNewCard(false);
-      await refreshCards();
+      await refreshCards(selectedId);
     } catch (e: any) {
       onToast(`Error: ${e.message}`);
     }
@@ -377,11 +393,12 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
   return (
     <aside
+      id="pane-right-studio"
       style={{ width }}
-      className="no-print flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)]"
+      className="study-studio no-print flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)]"
     >
-      {/* Top Tabs Bar (matches image_23084c.jpg, image_235a7d.jpg, image_235a84.jpg!) */}
-      <div className="flex items-center border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 pt-2">
+      <h2 className="study-panel-heading px-4 pt-4">Studio</h2>
+      <div aria-label="Studio tools" className="study-studio-tabs flex items-center px-2 pt-2">
         {([
           { id: 'notes', label: 'My Notes' },
           { id: 'quiz', label: 'Quiz' },
@@ -393,6 +410,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
             key={t.id}
             type="button"
             onClick={() => onTabChange(t.id)}
+            aria-pressed={activeTab === t.id}
             className={`relative flex-1 pb-2.5 text-center text-xs font-semibold transition ${
               activeTab === t.id
                 ? 'text-[var(--fg-primary)]'
@@ -412,7 +430,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
         <div className="flex flex-1 flex-col overflow-hidden p-3">
           <div className="mb-2 flex items-center justify-between">
             <span className="text-xs font-semibold text-[var(--fg-primary)]">
-              Personal Scratchpad {activeLesson ? `• ${activeLesson.title.slice(0, 26)}` : ''}
+              Personal notes
             </span>
             <button
               type="button"
@@ -433,7 +451,8 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                 : 'Select a lesson from the left rail to take notes.'
             }
             disabled={!activeLesson}
-            className="flex-1 resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3 font-mono text-xs leading-relaxed text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+            aria-label="Personal notes"
+            className="flex-1 resize-none rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-3 text-base leading-relaxed text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
           />
         </div>
       )}
@@ -445,7 +464,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
             <div>
               <h3 className="text-xs font-bold text-[var(--fg-primary)]">Active Recall Quiz</h3>
               <p className="text-xs text-[var(--fg-secondary)]">
-                Wrong answers jump straight to the exact video clip & add FSRS flashcards.
+                Review missed questions with a clip or flashcard.
               </p>
             </div>
             <button
@@ -587,6 +606,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
       {/* TAB 3: FLASHCARDS (FSRS right inside the Studio!) */}
       {activeTab === 'flashcards' && (
         <div className="flex flex-1 flex-col overflow-y-auto p-3 space-y-3">
+          {retention !== null && <p className="text-xs text-[var(--fg-secondary)]">Retention target: {Math.round(retention * 100)}%</p>}
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-0.5 text-xs">
               <button
@@ -656,7 +676,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
           {cardsLoading ? (
             <div className="flex flex-1 items-center justify-center">
-              <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
+              <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-text)]" />
             </div>
           ) : currentCard ? (
             <div className="flex flex-1 flex-col justify-between space-y-3">
@@ -669,7 +689,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                 className="flex min-h-[210px] cursor-pointer flex-col justify-between rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-4 shadow-sm transition hover:border-[var(--accent)]"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[var(--accent-text)]">
                     {flipped ? 'Answer' : 'Question — Tap to Flip'}
                   </span>
                   <div className="flex items-center gap-1">
@@ -678,11 +698,11 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSeekTimestamp(currentCard.source_timestamp_sec!);
+                          onSeekTimestamp(currentCard.source_timestamp_sec!, currentCard.lesson_id);
                         }}
                         className="ts-pill"
                       >
-                        ▶ {formatSecToPill(currentCard.source_timestamp_sec)}
+                        Source ▶ {formatSecToPill(currentCard.source_timestamp_sec)}
                       </button>
                     )}
                     <button
@@ -694,7 +714,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                         setNewBack(currentCard.back);
                         setShowNewCard(true);
                       }}
-                      className="rounded p-1 text-[var(--fg-muted)] hover:text-[var(--accent)]"
+                      className="rounded p-1 text-[var(--fg-muted)] hover:text-[var(--accent-text)]"
                       title="Edit card"
                     >
                       <Pencil className="h-3.5 w-3.5" />
@@ -795,13 +815,13 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
           <div className="flex-1 space-y-3 overflow-y-auto pr-0.5">
             {askingAi && (
               <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3 text-xs text-[var(--fg-secondary)]">
-                <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                 Searching grounded transcripts & notes...
               </div>
             )}
 
             {qaHistory.length === 0 && !askingAi ? (
-              <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-5 text-center text-xs text-[var(--fg-secondary)]">
+              <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-5 text-center text-sm text-[var(--fg-secondary)]">
                 Ask anything about {qaScope === 'lesson' ? 'this lecture' : 'your entire course notebook'}. Answers cite exact `[MM:SS]` video timestamps.
               </div>
             ) : (
@@ -813,20 +833,29 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                   <div className="rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-semibold text-[var(--fg-primary)]">
                     {item.query || item.question}
                   </div>
+                  {item.generation_mode && item.generation_mode !== 'unknown' && (
+                    <p className="text-xs text-[var(--fg-secondary)]">{
+                      ({ provider: 'AI synthesis · source excerpts verified',
+                        provider_abstained: 'AI found insufficient evidence',
+                        fallback: 'AI unavailable or unverified · source excerpts',
+                        transcript: 'Source excerpts',
+                        insufficient_evidence: 'Insufficient source evidence' } as Record<string, string>)[item.generation_mode]
+                    }</p>
+                  )}
                   <MarkdownView
                     markdown={item.answer_markdown || item.answer || ''}
-                    onSeekTimestamp={onSeekTimestamp}
-                    className="text-[13px]"
+                    className="studio-answer"
                   />
                   {item.citations && item.citations.filter((c) => c.start_sec !== undefined && c.start_sec !== null).length > 0 && (
                     <div className="flex flex-wrap gap-1 pt-1">
-                      {item.citations.filter((c) => c.start_sec !== undefined && c.start_sec !== null).map((c, ci) => (
+                      {item.citations.filter((c) => c.start_sec != null && (c.lesson_id || qaScope === 'lesson')).map((c, ci) => (
                         <CitationChip
                           key={ci}
                           startSec={c.start_sec || 0}
                           label={c.timestamp_label}
-                          quote={(c as any).quote || (c as any).snippet || (c as any).content}
-                          onSeek={onSeekTimestamp}
+                          quote={c.excerpt}
+                          sourceTitle={lessons.find((lesson) => lesson.id === c.lesson_id)?.title || c.source_title}
+                          onSeek={(sec) => onSeekTimestamp(sec, c.lesson_id)}
                         />
                       ))}
                     </div>
@@ -839,7 +868,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                     }}
                     className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-1.5 text-xs font-semibold text-[var(--fg-primary)] hover:bg-[var(--bg-hover)]"
                   >
-                    <BookmarkPlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <BookmarkPlus className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                     Save to My Notes
                   </button>
                 </div>

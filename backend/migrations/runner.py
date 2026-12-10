@@ -89,14 +89,14 @@ def _split_sql_statements(sql: str) -> List[str]:
     return statements
 
 
-def apply_migrations(db_path: Path = DB_PATH) -> int:
+def apply_migrations(db_path: Path | None = None) -> int:
     """Applies all pending migrations atomically inside explicit transactions."""
-    db_path = Path(db_path)
+    db_path = Path(DB_PATH if db_path is None else db_path)
     VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
     conn = init_connection(db_path)
     # Enable WAL once at migration/startup time (not on every request)
-    conn.execute("PRAGMA journal_mode = WAL;")
     try:
+        conn.execute("PRAGMA journal_mode = WAL;")
         current_version = get_current_schema_version(conn)
         migration_files = sorted(VERSIONS_DIR.glob("*.sql"))
         pending = []
@@ -122,6 +122,10 @@ def apply_migrations(db_path: Path = DB_PATH) -> int:
             statements = _split_sql_statements(sql)
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                # Another process may have applied this version while we waited for the writer lock.
+                if conn.execute("SELECT 1 FROM schema_migrations WHERE version = ?;", (ver,)).fetchone():
+                    conn.execute("COMMIT;")
+                    continue
                 for stmt in statements:
                     conn.execute(stmt)
                 conn.execute(

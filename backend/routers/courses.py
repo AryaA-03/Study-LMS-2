@@ -5,16 +5,20 @@ import uuid
 import json
 import sqlite3
 import logging
-import contextlib
 from datetime import datetime, timedelta
+from threading import Lock
+from urllib.parse import parse_qs, urlparse
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, BackgroundTasks
-from backend.database import get_db, get_db_context
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from backend.database import get_db
 from backend.models.schemas import (
     CourseCreateRequest,
     CourseUpdateRequest,
     CourseResponse,
+    CourseNoteExcerpt,
+    CourseNoteOverview,
     SourceImportRequest,
+    PendingSourceImport,
     SourceApprovalRequest,
     SourceResponse,
     LessonResponse,
@@ -31,86 +35,16 @@ from backend.models.schemas import (
 from backend.services.youtube import (
     discover_candidates,
     extract_metadata,
-    split_video_into_lessons,
 )
 from backend.services.concept_partitioner import partition_video
-from backend.services.study_bundle import generate_initial_concept_bundles
+from backend.services.transcription import CaptionRateLimited
 from backend.scheduler.engine import calculate_effective_minutes, get_study_dates, is_rest_day, default_clock, generate_schedule
-from backend.services.notes import get_or_generate_lesson_notes
 from backend.services.syllabus_matcher import match_syllabus_to_course
 
 logger = logging.getLogger("learn_lms.courses")
 from backend.deps import CurrentUser, get_current_user, require_course_owner
+from backend.infra.job_queue import enqueue_job
 router = APIRouter(prefix="/api/courses", tags=["courses"], dependencies=[Depends(get_current_user)])
-
-@contextlib.contextmanager
-def _get_background_db(db: Optional[sqlite3.Connection] = None):
-    """Context manager providing an active SQLite connection for background tasks.
-    
-    Uses dependency_overrides if set (for tests), otherwise opens a fresh
-    connection via get_db_context.
-    """
-    if db is not None:
-        yield db
-        return
-
-    import sys
-    main_mod = sys.modules.get("backend.main")
-    app = getattr(main_mod, "app", None) if main_mod else None
-    if app and get_db in getattr(app, "dependency_overrides", {}):
-        override_fn = app.dependency_overrides[get_db]
-        gen = override_fn()
-        conn = next(gen)
-        try:
-            yield conn
-        finally:
-            try:
-                next(gen)
-            except StopIteration:
-                pass
-    else:
-        with get_db_context() as conn:
-            yield conn
-
-async def pregenerate_initial_notes(course_id: str, db: Optional[sqlite3.Connection] = None) -> None:
-    """Pre-generates structured notes for the first 3 lessons in order (by order_index ASC)
-    of that course, skipping lessons that already have generated notes.
-    """
-    logger.info(f"[Courses] Background note pre-warming triggered for course {course_id}")
-    try:
-        with _get_background_db(db) as conn:
-            rows = conn.execute(
-                """
-                SELECT id, title FROM lessons
-                WHERE course_id = ?
-                ORDER BY order_index ASC
-                LIMIT 3;
-                """,
-                (course_id,),
-            ).fetchall()
-
-            for r in rows:
-                lesson_id = r["id"]
-                lesson_title = r["title"]
-                try:
-                    existing_note = conn.execute(
-                        """
-                        SELECT id FROM notes
-                        WHERE lesson_id = ? AND is_generated = 1 AND content_markdown IS NOT NULL AND content_markdown != '';
-                        """,
-                        (lesson_id,),
-                    ).fetchone()
-
-                    if not existing_note:
-                        logger.info(f"[Courses] Pre-generating initial notes for lesson {lesson_id} ({lesson_title})")
-                        await get_or_generate_lesson_notes(conn, course_id, lesson_id, force_regenerate=False)
-                    else:
-                        logger.info(f"[Courses] Notes already exist for lesson {lesson_id}, skipping pre-generation")
-                except Exception as inner_e:
-                    logger.warning(f"[Courses] Could not pre-generate notes for lesson {lesson_id}: {inner_e}")
-    except Exception as e:
-        logger.error(f"[Courses] Background note pregeneration failed for course {course_id}: {e}", exc_info=True)
-
 
 @router.post("", response_model=CourseResponse)
 def create_course(
@@ -203,7 +137,7 @@ def update_course(
         raise HTTPException(status_code=404, detail="Course not found")
 
     updates = []
-    params = []
+    params: list[Any] = []
     if req.title is not None:
         updates.append("title = ?")
         params.append(req.title)
@@ -382,59 +316,136 @@ def discover_sources(
         candidate_playlists=discovery["candidate_playlists"],
     )
 
-@router.post("/{course_id}/sources/import", response_model=SourceResponse, dependencies=[Depends(require_course_owner)])
+_youtube_import_lock = Lock()
+
+
+def _youtube_identity(url: str) -> tuple[str, str]:
+    if len(url) == 11 and "://" not in url:
+        return "youtube_video", url
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    if query.get("list"):
+        return "youtube_playlist", query["list"][0]
+    parts = parsed.path.strip("/").split("/")
+    if parsed.hostname == "youtu.be" or (len(parts) == 2 and parts[0] in {"shorts", "live", "embed"}):
+        return "youtube_video", parts[-1]
+    if query.get("v"):
+        return "youtube_video", query["v"][0]
+    return "", url
+
+
+@router.post(
+    "/{course_id}/sources/import",
+    response_model=SourceResponse | PendingSourceImport,
+    responses={202: {"model": PendingSourceImport}},
+    dependencies=[Depends(require_course_owner)],
+)
 def import_source(
     course_id: str,
     req: SourceImportRequest,
-    background_tasks: BackgroundTasks,
+    response: Response,
     db: sqlite3.Connection = Depends(get_db),
 ):
-    course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
-    if not course:
-        raise HTTPException(status_code=404, detail="Course not found")
-
-    logger.info(f"[Courses] Importing manual URL: {req.url} into course {course_id}")
-    cookie_row = db.execute("SELECT value FROM system_settings WHERE key = 'cookies_browser';").fetchone()
-    cookies_browser = cookie_row["value"] if cookie_row else None
-
     try:
-        validate_youtube_url_or_id(req.url)
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        result = import_youtube_source(course_id, req, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if isinstance(result, PendingSourceImport):
+        response.status_code = 202
+    return result
 
-    try:
-        meta = extract_metadata(req.url, cookies_browser=cookies_browser)
+
+def import_youtube_source(
+    course_id: str, req: SourceImportRequest, db: sqlite3.Connection, *, resume_job: Optional[str] = None,
+) -> SourceResponse | PendingSourceImport:
+    url = validate_youtube_url_or_id(req.url)
+    kind, identity = _youtube_identity(url)
+
+    # The sync route and background worker share this lock. No SQLite write
+    # transaction is held while yt-dlp fetches metadata.
+    with _youtube_import_lock:
+        if resume_job:
+            job = db.execute("SELECT payload_json FROM jobs WHERE id = ? AND status = 'running'", (resume_job,)).fetchone()
+            if not job:
+                raise ValueError("YouTube import was cancelled.")
+            req = SourceImportRequest(**json.loads(job["payload_json"]))
+        course = db.execute("SELECT owner_id FROM courses WHERE id = ?", (course_id,)).fetchone()
+        if not course:
+            raise HTTPException(status_code=404, detail="Course not found")
+        existing = db.execute(
+            """SELECT id, is_approved FROM sources
+            WHERE course_id = ? AND (url = ? OR (source_type = ? AND external_id = ?))
+            ORDER BY is_approved DESC, created_at LIMIT 1""",
+            (course_id, url, kind, identity),
+        ).fetchone()
+        if existing and (existing["is_approved"] or not req.is_approved):
+            source = get_source_by_id(existing["id"], db)
+            source.already_imported = True
+            return source
+        if not resume_job:
+            pending = db.execute(
+                """SELECT id, payload_json FROM jobs WHERE job_type = 'youtube_import' AND course_id = ?
+                AND status IN ('queued', 'running') AND json_extract(payload_json, '$.identity') = ? LIMIT 1""",
+                (course_id, f"{kind}:{identity}"),
+            ).fetchone()
+            if pending:
+                if req.is_approved and not json.loads(pending["payload_json"]).get("is_approved"):
+                    db.execute("UPDATE jobs SET payload_json = json_set(payload_json, '$.is_approved', json('true')) WHERE id = ?", (pending["id"],))
+                    db.commit()
+                return PendingSourceImport(job_id=pending["id"])
+
+        cookie_row = db.execute("SELECT value FROM system_settings WHERE key = 'cookies_browser'").fetchone()
+        try:
+            meta = extract_metadata(url, cookies_browser=cookie_row["value"] if cookie_row else None)
+        except CaptionRateLimited as exc:
+            if resume_job:
+                raise
+            job_id = enqueue_job(
+                db, "youtube_import", course_id,
+                {"url": url, "is_approved": req.is_approved, "identity": f"{kind}:{identity}"},
+                course["owner_id"], retry_at=exc.retry_at,
+            )
+            return PendingSourceImport(job_id=job_id)
+        except Exception as exc:
+            logger.warning("YouTube metadata import failed (%s)", type(exc).__name__)
+            raise ValueError("YouTube metadata could not be loaded. Check whether the link is available.") from exc
         if not meta or not meta.get("id"):
-            raise ValueError("Could not extract video or playlist information. URL may be unavailable, private, or invalid.")
-    except Exception as e:
-        logger.error(f"[Courses] Metadata extraction failed for {req.url}: {e}")
-        raise HTTPException(status_code=400, detail=f"Failed to fetch metadata from URL: {str(e)}")
+            raise ValueError("YouTube metadata could not be loaded. Check whether the link is available.")
 
-    source_type = "youtube_playlist" if ("entries" in meta or "playlist" in req.url.lower()) else "youtube_video"
-    source_id = str(uuid.uuid4())
-    title = meta.get("title", "Imported Source")
-    ext_id = meta.get("id")
-    meta_json = json.dumps({
-        "duration": meta.get("duration", 0),
-        "uploader": meta.get("uploader"),
-        "channel": meta.get("channel"),
-        "webpage_url": meta.get("webpage_url") or req.url,
-    })
+        db.execute("BEGIN IMMEDIATE")
+        if resume_job and not db.execute("SELECT 1 FROM jobs WHERE id = ? AND status = 'running'", (resume_job,)).fetchone():
+            raise ValueError("YouTube import was cancelled.")
+        source_type = "youtube_playlist" if "entries" in meta or kind == "youtube_playlist" else "youtube_video"
+        if not existing:
+            existing = db.execute(
+                """SELECT id, is_approved FROM sources WHERE course_id = ? AND source_type = ? AND external_id = ?
+                ORDER BY is_approved DESC, created_at LIMIT 1""",
+                (course_id, source_type, meta["id"]),
+            ).fetchone()
+            if existing and (existing["is_approved"] or not req.is_approved):
+                source = get_source_by_id(existing["id"], db)
+                source.already_imported = True
+                db.commit()
+                return source
+        source_id = existing["id"] if existing else str(uuid.uuid4())
+        title = meta.get("title") or "Imported Source"
+        meta_json = json.dumps({
+            "duration": meta.get("duration", 0), "uploader": meta.get("uploader"),
+            "channel": meta.get("channel"), "webpage_url": meta.get("webpage_url") or url,
+        })
+        db.execute(
+            """INSERT INTO sources (id, course_id, source_type, title, url, external_id, metadata_json, is_approved)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET title=excluded.title, source_type=excluded.source_type,
+              external_id=excluded.external_id, metadata_json=excluded.metadata_json, is_approved=excluded.is_approved""",
+            (source_id, course_id, source_type, title, url, meta["id"], meta_json, int(req.is_approved)),
+        )
+        if req.is_approved:
+            create_lessons_from_meta(course_id, source_id, meta, db)
+            enqueue_job(db, "smart_prepare", course_id=course_id, owner_id=course["owner_id"])
+        db.commit()
+        return get_source_by_id(source_id, db)
 
-    db.execute(
-        """
-        INSERT INTO sources (id, course_id, source_type, title, url, external_id, metadata_json, is_approved)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-        """,
-        (source_id, course_id, source_type, title, req.url, ext_id, meta_json, 1 if req.is_approved else 0),
-    )
-
-    if req.is_approved:
-        created_ids = create_lessons_from_meta(course_id, source_id, meta, db)
-        logger.info(f"[Courses] Created {len(created_ids)} lessons from approved source '{title}'")
-        background_tasks.add_task(pregenerate_initial_notes, course_id)
-
-    return get_source_by_id(source_id, db)
 
 def create_lessons_from_meta(
     course_id: str,
@@ -442,7 +453,11 @@ def create_lessons_from_meta(
     meta: Dict[str, Any],
     db: sqlite3.Connection,
 ) -> List[str]:
-    created_lesson_ids = []
+    created_lesson_ids: list[str] = []
+    start_index = db.execute(
+        "SELECT COALESCE(MAX(order_index) + 1, 0) FROM lessons WHERE course_id = ?;",
+        (course_id,),
+    ).fetchone()[0]
     # If playlist with entries
     if "entries" in meta and meta["entries"]:
         entries = meta["entries"]
@@ -476,7 +491,7 @@ def create_lessons_from_meta(
                         l["raw_duration_sec"],
                         priority_tag,
                         priority_tag,
-                        len(created_lesson_ids),
+                        start_index + len(created_lesson_ids),
                         l.get("chapter_title", ""),
                     ),
                 )
@@ -510,7 +525,7 @@ def create_lessons_from_meta(
                     l["raw_duration_sec"],
                     priority_tag,
                     priority_tag,
-                    len(created_lesson_ids),
+                    start_index + len(created_lesson_ids),
                     l.get("chapter_title", ""),
                 ),
             )
@@ -523,7 +538,6 @@ def create_lessons_from_meta(
 def approve_sources(
     course_id: str,
     req: SourceApprovalRequest,
-    background_tasks: BackgroundTasks,
     db: sqlite3.Connection = Depends(get_db),
 ):
     course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
@@ -534,22 +548,48 @@ def approve_sources(
     cookies_browser = cookie_row["value"] if cookie_row else None
 
     # Handle rejections
-    for sid in req.source_ids_to_reject:
+    for sid in req.source_ids_to_reject or []:
+        source = db.execute("SELECT url FROM sources WHERE id = ? AND course_id = ?", (sid, course_id)).fetchone()
+        if source and source["url"]:
+            kind, identity = _youtube_identity(source["url"])
+            db.execute(
+                """UPDATE jobs SET status = 'cancelled', message = 'Source rejected'
+                WHERE course_id = ? AND job_type = 'youtube_import' AND status IN ('queued', 'running')
+                  AND json_extract(payload_json, '$.identity') = ?""",
+                (course_id, f"{kind}:{identity}"),
+            )
         db.execute("DELETE FROM sources WHERE id = ? AND course_id = ?;", (sid, course_id))
     db.commit()
 
     approved_sources = []
-    for sid in req.source_ids_to_approve:
+    legacy_prepare_needed = False
+    for sid in req.source_ids_to_approve or []:
         s_row = db.execute("SELECT * FROM sources WHERE id = ? AND course_id = ?;", (sid, course_id)).fetchone()
         if not s_row:
             continue
 
+        metadata_unavailable = False
+        if s_row["url"] and s_row["source_type"] in {"youtube_video", "youtube_playlist"}:
+            try:
+                result = import_youtube_source(course_id, SourceImportRequest(url=s_row["url"], is_approved=True), db)
+            except ValueError:
+                # Keep the existing placeholder behavior for links that are
+                # genuinely unavailable. Rate-limited imports return a job.
+                metadata_unavailable = True
+            else:
+                if isinstance(result, SourceResponse):
+                    approved_sources.append(result)
+                continue
+
         db.execute("UPDATE sources SET is_approved = 1 WHERE id = ?;", (sid,))
         db.commit()
+        legacy_prepare_needed = True
 
         existing_lessons = db.execute("SELECT count(*) as c FROM lessons WHERE source_id = ?;", (sid,)).fetchone()
         if existing_lessons["c"] == 0 and s_row["url"]:
             try:
+                if metadata_unavailable:
+                    raise ValueError("YouTube metadata was unavailable")
                 meta = extract_metadata(s_row["url"], cookies_browser=cookies_browser)
                 create_lessons_from_meta(course_id, sid, meta, db)
                 db.commit()
@@ -574,11 +614,8 @@ def approve_sources(
 
         approved_sources.append(get_source_by_id(sid, db))
 
-    if req.source_ids_to_approve:
-        from pathlib import Path as _Path
-        _db_row = db.execute("PRAGMA database_list;").fetchone()
-        _target_db = _Path(_db_row[2]) if (_db_row and _db_row[2]) else None
-        background_tasks.add_task(generate_initial_concept_bundles, course_id, None, 3, _target_db)
+    if legacy_prepare_needed:
+        enqueue_job(db, "smart_prepare", course_id=course_id, owner_id=course["owner_id"])
 
     return approved_sources
 
@@ -980,6 +1017,53 @@ def list_lessons(course_id: str, db: sqlite3.Connection = Depends(get_db)):
         for r in rows
     ]
 
+@router.get("/{course_id}/notes/overview", response_model=List[CourseNoteOverview], dependencies=[Depends(require_course_owner)])
+def get_course_notes_overview(course_id: str, db: sqlite3.Connection = Depends(get_db)) -> List[CourseNoteOverview]:
+    """Read saved study notes, with source excerpts for lessons that lack them."""
+    lessons = db.execute(
+        """
+        SELECT l.id, l.title, l.chapter_title,
+               CASE WHEN n.generation_mode = 'llm' AND TRIM(n.content_markdown) != ''
+                    THEN n.content_markdown END AS study_notes_markdown
+        FROM lessons l
+        LEFT JOIN notes n ON n.id = (
+            SELECT latest.id FROM notes latest
+            WHERE latest.lesson_id = l.id AND latest.course_id = l.course_id
+            ORDER BY latest.updated_at DESC, latest.id DESC LIMIT 1
+        )
+        WHERE l.course_id = ? AND COALESCE(l.is_excluded, 0) = 0
+        ORDER BY l.order_index, l.id;
+        """,
+        (course_id,),
+    )
+    overview = {row["id"]: CourseNoteOverview(**dict(row)) for row in lessons}
+    rows = db.execute(
+        """
+        WITH ranked AS (
+            SELECT c.lesson_id, c.start_sec, substr(c.content, 1, 241) AS excerpt,
+                   ROW_NUMBER() OVER (PARTITION BY c.lesson_id ORDER BY c.chunk_index, c.id) AS position,
+                   COUNT(*) OVER (PARTITION BY c.lesson_id) AS total
+            FROM chunks c JOIN lessons l ON l.id = c.lesson_id AND l.course_id = c.course_id
+            WHERE c.course_id = ? AND COALESCE(l.is_excluded, 0) = 0
+              AND COALESCE(l.transcript_type, '') != 'structured_metadata'
+              AND TRIM(COALESCE(c.content, '')) != ''
+        )
+        SELECT lesson_id, start_sec, excerpt FROM ranked
+        WHERE position IN (1, (total + 1) / 2, total) ORDER BY lesson_id, position;
+        """,
+        (course_id,),
+    )
+    for row in rows:
+        item = overview[row["lesson_id"]]
+        if item.study_notes_markdown:
+            continue
+        excerpt = " ".join(row["excerpt"].split())
+        if len(excerpt) > 240:
+            excerpt = excerpt[:240].rsplit(" ", 1)[0] + "…"
+        item.excerpts.append(CourseNoteExcerpt(text=excerpt, start_sec=row["start_sec"]))
+    return list(overview.values())
+
+
 def get_source_by_id(source_id: str, db: sqlite3.Connection) -> SourceResponse:
     r = db.execute("SELECT * FROM sources WHERE id = ?;", (source_id,)).fetchone()
     if not r:
@@ -1256,21 +1340,25 @@ async def smart_prepare_course_endpoint(
     row = db.execute("SELECT id FROM courses WHERE id = ?;", (course_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Course not found")
-    if background:
-        from backend.infra.job_queue import enqueue_job
-        existing = db.execute(
-            "SELECT id FROM jobs WHERE course_id = ? AND job_type = 'smart_prepare' AND status IN ('queued', 'running') LIMIT 1;",
-            (course_id,),
-        ).fetchone()
-        if existing:
-            return {"job_id": existing["id"], "status": "queued", "course_id": course_id}
-        jid = enqueue_job(
-            db,
-            "smart_prepare",
-            course_id=course_id,
-            payload={"course_id": course_id, "force_repartition": force_repartition},
-            owner_id=user.id,
-        )
-        return {"job_id": jid, "status": "queued", "course_id": course_id}
     from backend.services.smart_prepare import smart_prepare_course
-    return await smart_prepare_course(db, course_id, force_repartition=force_repartition)
+    from backend.services.transcription import CaptionRateLimited
+
+    retry_at = None
+    if not background:
+        try:
+            return await smart_prepare_course(db, course_id, force_repartition=force_repartition)
+        except CaptionRateLimited as exc:
+            retry_at = exc.retry_at
+    existing = db.execute(
+        "SELECT id FROM jobs WHERE course_id = ? AND job_type = 'smart_prepare' AND status IN ('queued', 'running') LIMIT 1;",
+        (course_id,),
+    ).fetchone()
+    job_id = existing["id"] if existing else enqueue_job(
+        db,
+        "smart_prepare",
+        course_id=course_id,
+        payload={"course_id": course_id, "force_repartition": force_repartition},
+        owner_id=user.id,
+        retry_at=retry_at,
+    )
+    return {"job_id": job_id, "status": "queued", "course_id": course_id}

@@ -93,6 +93,14 @@ export interface ScheduleResponse {
   can_undo?: boolean;
 }
 
+export interface CourseNoteOverview {
+  id: string;
+  title: string;
+  chapter_title?: string | null;
+  study_notes_markdown?: string | null;
+  excerpts: Array<{ text: string; start_sec: number | null }>;
+}
+
 export interface LessonNotes {
   lesson_id: string;
   content_markdown: string;
@@ -105,6 +113,8 @@ export interface LessonNotes {
 
 export interface QACitation {
   chunk_id?: string;
+  excerpt?: string;
+  source_title?: string;
   start_sec?: number;
   timestamp_label?: string;
   lesson_id?: string;
@@ -112,6 +122,7 @@ export interface QACitation {
 }
 
 export interface QAItem {
+  generation_mode?: string;
   id?: string;
   query?: string;
   question?: string;
@@ -121,7 +132,16 @@ export interface QAItem {
   created_at?: string;
 }
 
+export interface LessonScreenshot {
+  id: string;
+  timestamp_sec: number;
+  formatted_time: string;
+  url: string;
+  caption: string;
+}
+
 export interface QuizQuestion {
+  topic_name?: string;
   id: string;
   question?: string;
   question_text?: string;
@@ -152,6 +172,7 @@ export interface QuizSubmitResult {
   correct_count: number;
   total_questions: number;
   mastery_status?: string;
+  tested_out_lessons?: string[];
   schedule_updated?: boolean;
   flashcards_created?: number;
   results?: Array<{
@@ -210,6 +231,14 @@ export interface JobStatus {
   message?: string;
   result?: any;
   error_text?: string;
+}
+
+export interface SyllabusPreview {
+  matched_lessons_count: number;
+  total_lessons: number;
+  saved_minutes: number;
+  topics: { topic: string; matched_lesson_count: number }[];
+  lessons: { id: string; title: string; is_matched: boolean; match_score: number }[];
 }
 
 export interface SystemSettings {
@@ -291,7 +320,7 @@ export const api = {
     return { candidates: combined };
   },
   importSource: (courseId: string, url: string, is_approved = true) =>
-    request<SourceItem>(`/api/courses/${courseId}/sources/import`, {
+    request<(SourceItem & { already_imported?: boolean }) | { job_id: string; status: "queued" }>(`/api/courses/${courseId}/sources/import`, {
       method: 'POST',
       body: JSON.stringify({ url, is_approved }),
     }),
@@ -330,7 +359,7 @@ export const api = {
   toggleExcludeLesson: (courseId: string, lessonId: string) =>
     request<Lesson>(`/api/courses/${courseId}/lessons/${lessonId}/toggle-exclude`, { method: 'POST' }),
   matchSyllabus: (courseId: string, syllabus_text: string, strictness: 'strict' | 'balanced' | 'comprehensive' = 'balanced') =>
-    request<any>(`/api/courses/${courseId}/syllabus/match`, {
+    request<SyllabusPreview>(`/api/courses/${courseId}/syllabus/match`, {
       method: 'POST',
       body: JSON.stringify({ syllabus_text, strictness }),
     }),
@@ -344,10 +373,10 @@ export const api = {
   getSchedule: (courseId: string) => request<ScheduleResponse>(`/api/courses/${courseId}/schedule`),
   generateSchedule: (courseId: string) =>
     request<ScheduleResponse>(`/api/courses/${courseId}/schedule/generate`, { method: 'POST' }),
-  replanSchedule: (courseId: string, mode: 'normal' | 'compress' | 'strict_pacing' = 'normal') =>
+  replanSchedule: (courseId: string, mode: 'normal' | 'compress' | 'strict_pacing' = 'normal', timings: Partial<Course> = {}) =>
     request<any>(`/api/courses/${courseId}/schedule/replan`, {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, ...timings }),
     }),
   completeAllocation: (courseId: string, allocationId: string) =>
     request<ScheduleResponse>(`/api/courses/${courseId}/schedule/allocations/${allocationId}/complete`, { method: 'POST' }),
@@ -359,6 +388,9 @@ export const api = {
     request<ScheduleResponse>(`/api/courses/${courseId}/schedule/undo`, { method: 'POST' }),
 
   // Notes
+  getCourseNotesOverview: (courseId: string, signal?: AbortSignal) =>
+    request<CourseNoteOverview[]>(`/api/courses/${courseId}/notes/overview`, { signal }),
+
   getLessonNotes: (lessonId: string, signal?: AbortSignal) =>
     request<LessonNotes>(`/api/lessons/${lessonId}/notes`, { signal }),
   regenerateLessonNotes: (lessonId: string) =>
@@ -410,6 +442,8 @@ export const api = {
     }),
 
   // Flashcards (FSRS)
+  flashcardCounts: (courseId: string) =>
+    request<{ target_retention: number }>(`/api/courses/${courseId}/flashcards/counts`),
   listFlashcards: (courseId: string, dueOnly = false, lessonId?: string) => {
     const params = new URLSearchParams();
     if (dueOnly) params.set('due_only', 'true');
@@ -451,9 +485,10 @@ export const api = {
     request<{ success: boolean }>(`/api/courses/${courseId}/pyq/papers/${paperId}`, { method: 'DELETE' }),
 
   // Cram Sheet & Background Jobs
-  getCramSheet: (courseId: string, scope?: { source_id?: string; chapter_title?: string }) => {
+  getCramSheet: (courseId: string, scope?: { source_id?: string; chapter_title?: string; video_id?: string }) => {
     const qs = new URLSearchParams();
     if (scope?.source_id) qs.set('source_id', scope.source_id);
+    if (scope?.video_id) qs.set('video_id', scope.video_id);
     if (scope?.chapter_title) qs.set('chapter_title', scope.chapter_title);
     const qstr = qs.toString();
     return request<CramSheet>(`/api/courses/${courseId}/cram-sheet${qstr ? `?${qstr}` : ''}`);
@@ -461,7 +496,7 @@ export const api = {
   generateCramSheet: (
     courseId: string,
     force_refresh = true,
-    scope?: { source_id?: string; chapter_title?: string },
+    scope?: { source_id?: string; chapter_title?: string; video_id?: string },
   ) =>
     request<CramSheet>(`/api/courses/${courseId}/cram-sheet/generate`, {
       method: 'POST',
@@ -479,17 +514,17 @@ export const api = {
 
   // Transcription & Keyframe Slides
   transcribeLesson: (lessonId: string) =>
-    request<{ success: boolean; lesson_id: string; transcript_type: string; chunk_count: number }>(
+    request<{ success: boolean; lesson_id: string; transcript_type: string; chunk_count: number; retry_at?: number }>(
       `/api/lessons/${lessonId}/transcribe`,
       { method: 'POST' },
     ),
   captureScreenshots: (lessonId: string) =>
-    request<Array<{ id: string; timestamp_sec: number; image_url: string; caption?: string }>>(
+    request<LessonScreenshot[]>(
       `/api/lessons/${lessonId}/screenshots`,
       { method: 'POST' },
     ),
   listScreenshots: (lessonId: string) =>
-    request<Array<{ id: string; timestamp_sec: number; image_url: string; caption?: string }>>(
+    request<LessonScreenshot[]>(
       `/api/lessons/${lessonId}/screenshots`,
     ),
   updateFlashcard: (courseId: string, cardId: string, payload: { front: string; back: string }) =>

@@ -9,10 +9,12 @@ import asyncio
 import json
 import logging
 import sqlite3
+from time import time
 from typing import Any, Dict, Optional
 
 from backend.database import get_db_context
-from backend.infra.job_queue import get_job, update_job_progress
+from backend.infra.job_queue import defer_caption_job, update_job_progress
+from backend.services.transcription import CaptionRateLimited, ingest_video_lesson
 
 logger = logging.getLogger("learn_lms.job_worker")
 
@@ -24,9 +26,11 @@ def _claim_next_queued_job() -> Optional[Dict[str, Any]]:
             """
             SELECT * FROM jobs
             WHERE status = 'queued' AND attempts < 3
+              AND COALESCE(json_extract(cursor_json, '$.retry_at'), 0) <= ?
             ORDER BY created_at ASC
             LIMIT 1;
-            """
+            """,
+            (time(),),
         ).fetchone()
         if not row:
             return None
@@ -137,6 +141,15 @@ async def _execute_job(job: Dict[str, Any]) -> None:
             with get_db_context() as conn:
                 update_job_progress(conn, job_id, "completed", 100, "Background study bundles complete")
 
+        elif job_type == "youtube_import":
+            await asyncio.to_thread(_resume_youtube_import, course_id, job_id, payload)
+
+        elif job_type == "caption_lesson":
+            with get_db_context() as conn:
+                success, _, count = await ingest_video_lesson(conn, str(payload["lesson_id"]), course_id)
+                message = f"Captions ready ({count} chunks)" if success else "No captions available for this lesson"
+                update_job_progress(conn, job_id, "completed", 100, message)
+
         else:
             with get_db_context() as conn:
                 update_job_progress(
@@ -147,6 +160,9 @@ async def _execute_job(job: Dict[str, Any]) -> None:
                     f"Unknown job type: {job_type}",
                     error_text=f"Unsupported job_type={job_type}",
                 )
+    except CaptionRateLimited as exc:
+        with get_db_context() as conn:
+            defer_caption_job(conn, job_id, exc.retry_at)
     except Exception as exc:
         logger.error(f"[JobWorker] Job {job_id} failed: {exc}", exc_info=True)
         try:
@@ -154,6 +170,27 @@ async def _execute_job(job: Dict[str, Any]) -> None:
                 update_job_progress(conn, job_id, "failed", 0, "Job failed", error_text=str(exc))
         except Exception:
             pass
+
+
+def _resume_youtube_import(course_id: str, job_id: str, payload: Dict[str, Any]) -> None:
+    from backend.models.schemas import SourceImportRequest, SourceResponse
+    from backend.routers.courses import import_youtube_source
+    from backend.routers.schedule import generate_course_schedule, trigger_course_reflow
+
+    with get_db_context() as conn:
+        result = import_youtube_source(course_id, SourceImportRequest(**payload), conn, resume_job=job_id)
+        if not isinstance(result, SourceResponse) or is_job_cancelled(job_id):
+            return
+        if result.is_approved and conn.execute(
+            """SELECT 1 FROM lessons l WHERE l.source_id = ? AND l.is_excluded = 0 AND COALESCE(l.is_tested_out, 0) = 0
+            AND NOT EXISTS (SELECT 1 FROM schedule_allocations a WHERE a.lesson_id = l.id) LIMIT 1""",
+            (result.id,),
+        ).fetchone():
+            if conn.execute("SELECT 1 FROM schedule_allocations WHERE course_id = ? LIMIT 1", (course_id,)).fetchone():
+                trigger_course_reflow(course_id, conn)
+            else:
+                generate_course_schedule(course_id, conn)
+        update_job_progress(conn, job_id, "completed", 100, "YouTube source imported", result={"source_id": result.id})
 
 
 class BackgroundJobWorker:

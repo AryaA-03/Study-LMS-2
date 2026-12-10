@@ -42,11 +42,16 @@ export const AddSourceModal: React.FC<{
     try {
       if (tab === 'youtube') {
         if (!ytUrl.trim()) throw new Error('Enter a YouTube URL');
-        const src = await api.importSource(courseId, ytUrl.trim(), true);
-        if (src?.id) await api.approveSources(courseId, [src.id], []);
-        await api.clusterTopics(courseId).catch(() => {});
-        await api.generateSchedule(courseId).catch(() => {});
-        onToast('YouTube source imported & topics grouped!');
+        const result = await api.importSource(courseId, ytUrl.trim(), true);
+        if ('job_id' in result) {
+          onToast('YouTube limited requests. The import will resume automatically.');
+        } else if (result.already_imported) {
+          onToast('This source is already in your course.');
+        } else {
+          await api.clusterTopics(courseId).catch(() => {});
+          await api.generateSchedule(courseId).catch(() => {});
+          onToast('YouTube source imported & topics grouped!');
+        }
       } else if (tab === 'pdf') {
         if (!pdfFile) throw new Error('Select a PDF file');
         await api.uploadPdfSource(courseId, pdfFile, pdfFile.name);

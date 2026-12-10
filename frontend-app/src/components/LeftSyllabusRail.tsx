@@ -25,9 +25,10 @@ interface LeftSyllabusRailProps {
   sources: SourceItem[];
   activeLessonId: string | null;
   collapsed: boolean;
+  planControl: React.ReactNode;
   width: number;
   onToggleCollapse: () => void;
-  onSelectLesson: (lesson: Lesson, alloc?: AllocationItem) => void;
+  onSelectLesson: (lesson: Lesson, alloc?: AllocationItem, fullLesson?: boolean) => void;
   onToggleComplete: (alloc: AllocationItem) => void;
   onSkipAllocation: (alloc: AllocationItem) => void;
   onOpenAddSource: () => void;
@@ -52,6 +53,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
   sources,
   activeLessonId,
   collapsed,
+  planControl,
   width,
   onToggleCollapse,
   onSelectLesson,
@@ -82,6 +84,11 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
   }, [schedule]);
 
   const days = schedule?.days || [];
+  const visibleDays = days.map((day, index) => {
+    const allocations = day.allocations.filter((item) =>
+      matchesFilter(lessonById.get(item.lesson_id)?.title ?? item.lesson_title, item.pyq_hit_count || 0, filter));
+    return { day, index, allocations, minutes: Math.round(allocations.reduce((sum, item) => sum + item.effective_minutes, 0)) };
+  }).filter(({ allocations }) => allocations.length > 0);
 
   const topicGroups = useMemo(() => {
     const groups: Array<{ title: string; items: Lesson[]; totalMin: number; completedCount: number }> = [];
@@ -121,20 +128,18 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
           >
             <PanelLeftOpen className="h-4 w-4" />
           </button>
+          {planControl}
           <div className="my-1 h-px w-6 bg-[var(--border-subtle)]" />
           {days.length > 0
-            ? days.slice(0, 14).map((d, idx) => {
+            ? visibleDays.slice(0, 14).map(({day: d, index: idx, allocations, minutes: mins}) => {
                 const isActiveDay = d.allocations.some((a) => a.lesson_id === activeLessonId);
                 const allDone = d.allocations.length > 0 && d.allocations.every((a) => a.is_completed);
-                const mins = Math.round(
-                  d.total_effective_minutes ?? d.total_minutes ?? d.allocations.reduce((s, a) => s + (a.effective_minutes || 0), 0),
-                );
                 return (
                   <button
                     key={d.date || idx}
                     type="button"
                     onClick={() => {
-                      const first = d.allocations[0];
+                      const first = allocations[0];
                       if (first) {
                         const les = lessonById.get(first.lesson_id);
                         if (les) onSelectLesson(les, first);
@@ -184,14 +189,15 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
   return (
     <aside
       style={{ width }}
-      className="no-print flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)] select-none"
+      className="study-syllabus no-print flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg-sidebar)] select-none"
     >
       {/* Clean Minimal Header: Syllabus + By Day / By Topic */}
       <div className="px-3.5 pt-3.5 pb-2.5 space-y-2.5">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-bold uppercase tracking-wider text-[var(--fg-muted)]">
-            Syllabus
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <div className="flex items-center gap-1.5">
+            <h2 className="study-panel-heading">Syllabus</h2>
+            {planControl}
+          </div>
           <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-0.5 text-xs">
             <button
               type="button"
@@ -224,12 +230,13 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
             { id: 'all', label: 'All' },
             { id: 'concepts', label: 'Concepts' },
             { id: 'examples', label: 'Examples' },
-            { id: 'pyqs', label: '🔥 PYQs' },
+            { id: 'pyqs', label: 'PYQs' },
           ] as const).map((f) => (
             <button
               key={f.id}
               type="button"
               onClick={() => setFilter(f.id)}
+              aria-pressed={filter === f.id}
               className={`flex-1 rounded-md py-1 text-xs font-semibold transition ${
                 filter === f.id
                   ? 'bg-[var(--bg-card)] text-[var(--fg-primary)] shadow-sm'
@@ -246,25 +253,17 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
       <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-2.5">
         {viewMode === 'days' ? (
           days.length > 0 ? (
-            days.map((day, dIdx) => {
-              const filteredAllocs = day.allocations.filter((a) =>
-                matchesFilter(a.lesson_title, a.pyq_hit_count || 0, filter),
-              );
-              if (filteredAllocs.length === 0) return null;
-
+            visibleDays.map(({day, index: dIdx, allocations: filteredAllocs, minutes: dayMins}) => {
               const gKey = `day-${day.date || dIdx}`;
               const isCollapsed = !!collapsedGroups[gKey];
               const doneCount = filteredAllocs.filter((a) => a.is_completed).length;
               const pct = Math.round((doneCount / filteredAllocs.length) * 100);
-              const dayMins = Math.round(
-                day.total_effective_minutes ?? day.total_minutes ?? filteredAllocs.reduce((acc, a) => acc + (a.effective_minutes || 0), 0),
-              );
-
               return (
-                <div key={gKey} className="space-y-1">
+                <div key={gKey} className="study-day space-y-1">
                   <button
                     type="button"
                     onClick={() => toggleGroup(gKey)}
+                    aria-expanded={!isCollapsed}
                     className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]/70"
                   >
                     <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--fg-secondary)]">
@@ -289,7 +288,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                         return (
                           <div
                             key={alloc.id}
-                            onClick={() => les && onSelectLesson(les, alloc)}
+
                             className={`group flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] transition cursor-pointer ${
                               isActive
                                 ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold shadow-sm'
@@ -302,7 +301,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                                 e.stopPropagation();
                                 onToggleComplete(alloc);
                               }}
-                              className="mt-0.5 shrink-0 text-[var(--fg-muted)] hover:text-[var(--accent)]"
+                              className="mt-0.5 shrink-0 text-[var(--fg-muted)] hover:text-[var(--accent-text)]"
                               title={alloc.is_completed ? 'Completed' : 'Mark completed'}
                             >
                               {alloc.is_completed ? (
@@ -311,11 +310,11 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                                 <Circle className="h-3.5 w-3.5" />
                               )}
                             </button>
-                            <div className="min-w-0 flex-1">
-                              <div className={`line-clamp-2 leading-snug ${alloc.is_completed ? 'line-through opacity-55' : ''}`}>
-                                {alloc.lesson_title}
-                              </div>
-                            </div>
+                            <button type="button" className="min-w-0 flex-1 text-left text-sm"
+                              aria-current={isActive ? 'true' : undefined} disabled={!les}
+                              onClick={() => les && onSelectLesson(les, alloc)}>
+                              <span className="line-clamp-2 leading-snug">{les?.title ?? alloc.lesson_title}</span>
+                            </button>
                             <div className="flex shrink-0 items-center gap-1 pt-0.5 text-xs text-[var(--fg-muted)]">
                               {(alloc.pyq_hit_count || 0) > 0 && <Flame className="h-3 w-3 text-[var(--warning)]" />}
                               <span className="font-mono">{Math.max(1, Math.round(alloc.effective_minutes))}m</span>
@@ -326,7 +325,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                                     e.stopPropagation();
                                     onSkipAllocation(alloc);
                                   }}
-                                  className="hidden group-hover:inline-flex rounded p-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
+                                  className="inline-flex rounded p-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
                                   title="Skip to later day"
                                 >
                                   <SkipForward className="h-3 w-3" />
@@ -383,7 +382,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                       return (
                         <div
                           key={les.id}
-                          onClick={() => onSelectLesson(les, alloc)}
+                          onClick={() => onSelectLesson(les, alloc, true)}
                           className={`flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] cursor-pointer transition ${
                             isActive
                               ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
@@ -419,7 +418,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
           <button
             type="button"
             onClick={onOpenAddSource}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-semibold text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
           >
             <FolderPlus className="h-3 w-3" /> Add
           </button>
@@ -439,7 +438,7 @@ export const LeftSyllabusRail: React.FC<LeftSyllabusRailProps> = ({
                   ) : src.source_type === 'url' || src.source_type === 'web_page' ? (
                     <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
                   ) : (
-                    <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    <Film className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
                   )}
                   <span className="truncate text-[var(--fg-primary)]" title={src.title}>
                     {src.title}

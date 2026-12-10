@@ -119,55 +119,7 @@ def test_full_syllabus_cram_sheet_generation(tmp_path):
 
 
 @pytest.mark.e2e
-def test_diagnostic_pre_test_live_ui():
-    playwright = pytest.importorskip("playwright.sync_api")
-    with playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1440, "height": 900})
-
-        console_errors = []
-        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-
-        page.goto("http://127.0.0.1:8000")
-        page.wait_for_selector(".day-group-card", timeout=15000)
-
-        # 1. Open Diagnostic Pre-Test Modal
-        page.click("#btn-diagnostic-test")
-        page.wait_for_selector("#diagnostic-modal:not(.hidden)", timeout=5000)
-
-        # 2. Verify Diagnostic Questions rendered with Topic Badges
-        page.wait_for_selector(".diagnostic-option-card", timeout=10000)
-        badge_texts = page.locator("#diagnostic-content-container span:has-text('Topic')").all_inner_texts()
-        assert len(badge_texts) >= 3, f"Expected multiple topic badges, got: {badge_texts}"
-        for b in badge_texts:
-            assert "watching" not in b.lower()
-
-        # 3. Verify question text does not have video noise
-        first_q = page.locator("#diagnostic-content-container span.font-bold").first.inner_text()
-        assert "watching and see you" not in first_q.lower()
-        assert "[music]" not in first_q.lower()
-
-        # 4. Select options and submit
-        page.locator(".diagnostic-option-card").first.click()
-        page.click("#btn-submit-diagnostic")
-
-        # 5. Verify celebratory results screen appears
-        page.wait_for_selector("#btn-finish-diagnostic", timeout=10000)
-        result_text = page.locator("#diagnostic-content-container").inner_text()
-        assert "Diagnostic Placement Complete" in result_text or "Diagnostic Assessment Complete" in result_text
-        assert "Tested Out" in result_text
-
-        # 6. Click Return to Updated Schedule
-        page.click("#btn-finish-diagnostic")
-        assert page.is_hidden("#diagnostic-modal")
-
-        # 7. Open Cram Sheet and verify Full Syllabus button exists
-        page.click("#btn-open-cram-sheet")
-        page.wait_for_selector("#modal-cram-sheet:not(.hidden)", timeout=5000)
-        assert page.is_visible("#btn-full-cram-sheet")
-        assert page.is_visible("#btn-print-cram-sheet")
-        assert page.is_visible("#btn-download-cram-md")
-        page.click("#btn-close-cram-sheet")
-
-        assert len(console_errors) == 0, f"Found console errors: {console_errors}"
-        browser.close()
+def test_diagnostic_pre_test_live_ui(react_course):
+    from browser_cases import answer_diagnostic
+    result = answer_diagnostic(react_course)
+    assert result["schedule_updated"]
