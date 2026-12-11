@@ -488,3 +488,51 @@ async def test_promoted_title_stays_grouped_with_sibling_clip(tmp_path):
         ]
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("chapter", ["", "Unit 1: Table relationships"])
+@pytest.mark.asyncio
+async def test_prepare_uses_local_caption_topics_and_keeps_playlist_lecture_context(tmp_path, chapter):
+    path = tmp_path / "prepare-relating.db"
+    apply_migrations(path)
+    conn = init_connection(path)
+    try:
+        conn.execute("INSERT INTO courses(id,title,goal_query,target_date) VALUES ('c','DB','Review','2027-01-01')")
+        conn.execute(
+            "INSERT INTO sources(id,course_id,title,source_type) VALUES ('s','c','SQL Course','youtube_playlist')"
+        )
+        conn.executemany(
+            """INSERT INTO lessons (id,course_id,source_id,title,chapter_title,video_id,start_sec,end_sec,
+                    raw_duration_sec,order_index) VALUES (?,'c','s',?,?,'abcdefghijk',?,?,60,?)""",
+            [("a", "Relating tables [00:00 - 01:00]", chapter, 0, 60, 0),
+             ("b", "Relating tables [01:00 - 02:00]", chapter, 60, 120, 1)],
+        )
+        conn.execute(
+            "INSERT INTO notes(id,course_id,lesson_id,content_markdown,personal_notes) VALUES ('n','c','b','','Review joins')"
+        )
+        conn.commit()
+        captions = [
+            {"start_sec": 0, "end_sec": 60, "content": "Sea Lions populate the first table. Sea Lions have a tracking ID."},
+            {"start_sec": 60, "end_sec": 120, "content": "Sea Lions belong to a table. LEFT JOIN keeps unmatched rows. LEFT JOIN fills missing columns with NULL."},
+        ]
+        clips = [
+            dict(caption, title="Sea Lions", chapter_title="Sea Lions", partition_mode="deterministic")
+            for caption in captions
+        ]
+        with patch("backend.services.smart_prepare.fetch_youtube_captions", new=AsyncMock(return_value=captions)),              patch("backend.services.smart_prepare.partition_video_async", new=AsyncMock(return_value=clips)):
+            result = await smart_prepare_course(conn, "c")
+
+        assert result["new_semantic_clips"] == 2
+        module = chapter or "Relating tables"
+        rows = conn.execute("SELECT id,title,chapter_title,start_sec,end_sec FROM lessons ORDER BY order_index").fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("a", "Sea Lions", module, 0, 60),
+            ("b", "LEFT JOIN", module, 60, 120),
+        ]
+        assert conn.execute("SELECT personal_notes FROM notes WHERE id='n' AND lesson_id='b'").fetchone()[0] == "Review joins"
+        for table in ("chunks", "chunks_fts"):
+            assert [r[0] for r in conn.execute(f"SELECT content FROM {table} ORDER BY lesson_id")] == [
+                caption["content"] for caption in captions
+            ]
+    finally:
+        conn.close()

@@ -165,13 +165,20 @@ async def smart_prepare_course(
                 title = matched["title"]
                 chapter_clips = chapter_rows[chapter]
                 module = chapter_label if named_chapter else matched.get("chapter_title") or chapter_label
+                if (
+                    local and not named_chapter and row["source_type"] == "youtube_playlist"
+                    and matched.get("partition_mode") == "deterministic"
+                ):
+                    # An unchaptered playlist entry belongs under its lecture title.
+                    # A phrase from a wider caption window may describe a different clip.
+                    module = _FIXED_SLICE_RE.sub("", row["title"]).strip() or rows[0]["source_title"]
                 if matched.get("partition_mode") == "deterministic" and source_topics:
                     position = chapter_clips.index(row)
                     low = position * len(source_topics) // len(chapter_clips)
                     high = max(low + 1, (position + 1) * len(source_topics) // len(chapter_clips))
                     title = " · ".join(source_topics[low:high][:2])[:110].rstrip()
                 if title.casefold() in seen and local and not source_topics:
-                    title = extract_deterministic_topic_title(local, title, 1)
+                    title = extract_deterministic_topic_title(local, title, 1, excluded_titles=seen)
                 if not is_placeholder_lesson_title(title):
                     unique = title
                     ordinal = 2
