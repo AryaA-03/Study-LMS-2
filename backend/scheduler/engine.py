@@ -582,7 +582,10 @@ def repack_schedule(
     else:
         raw_target = config.get("target_date") or config.get("exam_date")
         if isinstance(raw_target, str):
-            target_date = datetime.strptime(raw_target, "%Y-%m-%d").date()
+            if len(raw_target) == 10 and raw_target[4] == raw_target[7] == "-":
+                target_date = date.fromisoformat(raw_target)
+            else:
+                target_date = datetime.strptime(raw_target, "%Y-%m-%d").date()
         elif isinstance(raw_target, date):
             target_date = raw_target
         else:
@@ -689,7 +692,7 @@ def repack_schedule(
                         lesson_id=lid,
                         clip_id=lid,
                         lesson_title=clip.get("title", f"Clip {lid}"),
-                        scheduled_date=alloc_date.strftime("%Y-%m-%d"),
+                        scheduled_date=alloc_date.isoformat(),
                         allocated_start_sec=clip.get("start_sec", 0),
                         allocated_end_sec=clip.get("end_sec", raw_sec),
                         effective_minutes=eff_min,
@@ -731,7 +734,7 @@ def repack_schedule(
                     lesson_id=lid,
                     clip_id=lid,
                     lesson_title=clip.get("title", f"Clip {lid}"),
-                    scheduled_date=curr_d.strftime("%Y-%m-%d"),
+                    scheduled_date=curr_d.isoformat(),
                     allocated_start_sec=clip.get("start_sec", 0),
                     allocated_end_sec=clip.get("end_sec", raw_sec),
                     effective_minutes=eff_min,
@@ -749,8 +752,7 @@ def repack_schedule(
     # 5. Projected finish date calculation
     projected_finish_date = None
     if allocations:
-        dates_used = [datetime.strptime(a.scheduled_date, "%Y-%m-%d").date() for a in allocations]
-        projected_finish_date = max(dates_used)
+        projected_finish_date = date.fromisoformat(max(a.scheduled_date for a in allocations))
     else:
         projected_finish_date = today
 
@@ -765,7 +767,7 @@ def repack_schedule(
     days_list = []
     curr = today
     while curr <= calendar_end:
-        d_str = curr.strftime("%Y-%m-%d")
+        d_str = curr.isoformat()
         d_name = curr.strftime("%A")
         is_rest = is_rest_day(curr, rest_days)
         is_rev = (curr > deadline_effective and curr <= target_date)
@@ -787,7 +789,7 @@ def repack_schedule(
     prev = config.get("previous_schedule")
     if prev and isinstance(prev, dict):
         old_finish = prev.get("projected_finish_date")
-        new_finish = projected_finish_date.strftime("%Y-%m-%d") if projected_finish_date else None
+        new_finish = projected_finish_date.isoformat() if projected_finish_date else None
         days_diff = 0
         if old_finish and new_finish:
             try:
@@ -813,7 +815,7 @@ def repack_schedule(
     return {
         "allocations": allocations,
         "days": days_list,
-        "projected_finish_date": projected_finish_date.strftime("%Y-%m-%d") if projected_finish_date else None,
+        "projected_finish_date": projected_finish_date.isoformat() if projected_finish_date else None,
         "is_behind_schedule": is_behind,
         "target_date": target_date.strftime("%Y-%m-%d"),
         "minutes_per_day": minutes_per_day,
