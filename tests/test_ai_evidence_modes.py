@@ -706,14 +706,19 @@ def test_notes_drops_rejected_claim_without_losing_other_verified_examples():
 
 
 def test_notes_a_fenced_query_can_use_its_immediately_following_cited_result():
-    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+    from backend.services.notes import InvalidNoteEvidence, _notes_correction_request, _render_note_evidence
 
     sources = {"1": ('From the longlist table select the "title" column.', "[15:06]")}
     draft = '# Query\n\nTo get the `title` column:\n\n```sql\nSELECT title FROM longlist;\n```\n\nThis returns the titles {{1}}.'
     saved = _render_note_evidence(draft, sources, source_ids_only=True)
     assert 'SELECT title FROM longlist;' in saved and '[15:06]' in saved
-    with pytest.raises(InvalidNoteEvidence, match="identifier"):
-        _render_note_evidence(draft.replace('SELECT title','SELECT titles'), sources, source_ids_only=True)
+    invalid = draft.replace('SELECT title', 'SELECT titles')
+    with pytest.raises(InvalidNoteEvidence, match="identifier") as error:
+        _render_note_evidence(invalid, sources, source_ids_only=True)
+    correction = _notes_correction_request(invalid, sources, error.value)
+    assert "For code block 1, titles has no explicit source" in correction
+    assert "longlist is explicitly named in passages 1" in correction
+
 
 
 def test_notes_does_not_imply_that_limit_guarantees_insertion_order():
@@ -729,6 +734,7 @@ def test_notes_does_not_imply_that_limit_guarantees_insertion_order():
                               sources, source_ids_only=True)
 
 
+
 def test_natural_join_notes_validate_table_names_against_the_cited_source():
     from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
 
@@ -737,3 +743,242 @@ def test_natural_join_notes_validate_table_names_against_the_cited_source():
     assert "[01:14:34]" in _render_note_evidence(note, sources, source_ids_only=True)
     with pytest.raises(InvalidNoteEvidence, match="identifier"):
         _render_note_evidence(note.replace('"migrations"', '"migration"'), sources, source_ids_only=True)
+
+
+async def test_gemini_long_notes_repair_stays_on_gemini_and_checks_the_next_batch(monkeypatch):
+    import re
+    from backend.services import notes
+
+    monkeypatch.setenv("ACTIVE_LLM_PROVIDER", "gemini")
+    chunks = [{"content": "A relational table stores rows with a common schema. " * 55,
+               "start_sec": index * 30} for index in range(12)]
+    calls = []
+
+    async def controlled(_gateway, *, prompt, **options):
+        section = int(re.search(r"This is transcript section (\d+) of", prompt)[1])
+        calls.append((section, options.get("only_provider")))
+        assert "Close the block with exactly three backticks on their own line." in prompt
+        assert "including example lead-ins and result explanations" in prompt
+        assert "Do not use a standalone bold line as a heading" in prompt
+        assert "With no ORDER BY, say the query returns up to N rows" in prompt
+        if len(calls) == 1:
+            return "# Study notes\n\nAn uncited claim.", "gemini:gemini-3.1-flash-lite"
+        ref = re.search(r"(?m)^Passage (\d+): A relational table", prompt)[1]
+        return f"# Section {section}\n\nA relational table stores rows with a common schema {{{{{ref}}}}}.", "gemini:gemini-3.1-flash-lite"
+
+    monkeypatch.setattr(LLMGateway, "generate_text", controlled)
+    result = await notes.generate_llm_structured_notes("Relational tables", chunks)
+    assert result and "An uncited claim" not in result and "Section 2" in result
+    assert calls[:3] == [(1, None), (1, "gemini"), (2, None)]
+    assert all(provider is None for _, provider in calls[2:])
+
+
+def test_long_notes_require_a_cited_intro_and_a_bare_closing_fence():
+    from backend.services.notes import InvalidNoteEvidence, _notes_correction_request, _render_note_evidence
+
+    sources = {"1": ('Select the "title" column from the longlist table.', "[15:06]")}
+    draft = '# Projection\n\nSelect the title column from longlist {{1}}.\n```sql\nSELECT title FROM longlist;\n```'
+    def render(text):
+        return _render_note_evidence(text, sources, source_ids_only=True)
+
+    assert "Select the title column from longlist [15:06]." in render(draft)
+    with pytest.raises(InvalidNoteEvidence, match="Uncited note text"):
+        render(draft.replace("{{1}}", ""))
+    invalid = draft + " {{1}}"
+    with pytest.raises(InvalidNoteEvidence, match="plain closing fence") as error:
+        render(invalid)
+    assert "Close code block 1 with bare backticks" in _notes_correction_request(invalid, sources, error.value)
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        render(draft.replace("SELECT title", "SELECT titles"))
+
+
+def test_notes_can_keep_grounded_list_after_dropping_uncited_intro():
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+
+    quote = "The lecture introduces grouping rows by category."
+    source = {"1": (quote, "[01:04]")}
+    payload = {
+        "markdown": "# Grouping\n\nThese are the only steps:\n\n1. Group rows by category {{1}}",
+        "evidence": [{"ref": 1, "passage": 1, "quote": quote}],
+    }
+    verified = _render_note_evidence(json.dumps(payload), source)
+    assert "1. Group rows by category [01:04]" in verified
+    assert "only steps" not in verified
+    payload["evidence"][0]["quote"] = quote.replace("rows", "values")
+    with pytest.raises(InvalidNoteEvidence, match="contiguous"):
+        _render_note_evidence(json.dumps(payload), source)
+
+
+def test_notes_ground_spoken_sql_identifiers_without_inventing_spellings():
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+
+    source = {
+        "1": ("Create table visits, with a station_id column and a rider_id column.", "[04:00]"),
+        "2": ("Join stations on visits dot station_id equals stations dot id.", "[04:12]"),
+    }
+    schema = "CREATE TABLE visits (station_id INTEGER, rider_id INTEGER);"
+    query = "SELECT visits.rider_id FROM visits JOIN stations ON visits.station_id = stations.id;"
+    draft = (
+        "# Lookup visits\n\nCreate the visits table {{1}}.\n\n```sql\n" + schema + "\n```\n\n"
+        "Join visits to stations {{1,2}}.\n\n```sql\n" + query + "\n```"
+    )
+    rendered = _render_note_evidence(draft, source, source_ids_only=True)
+    assert schema in rendered and query in rendered and "[04:12]" in rendered
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        _render_note_evidence(draft.replace("stations.id", "stations.ids"), source, source_ids_only=True)
+    spoken_only = {**source, "1": (source["1"][0].replace("rider_id", "rider ID"), "[04:00]")}
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        _render_note_evidence(draft, spoken_only, source_ids_only=True)
+
+
+def test_notes_repair_keeps_complete_supported_code_and_removes_orphaned_result():
+    from backend.services.notes import _retain_verified_note_claims
+
+    sources = {
+        "1": ('The "books" table has a column called title.', "[10:00]"),
+        "2": ("For this example, look at the first title.", "[11:00]"),
+        "3": ('The "books" table has a title and those titles are displayed.', "[12:00]"),
+    }
+    draft = (
+        '# Books\n\nThe table contains books {{1}}.\n'
+        'Always look at the first title {{2}}.\n\n'
+        'Select titles from the books table {{1}}:\n\n'
+        '```sql\nSELECT title\nFROM books;\n```\n\nThis returns titles {{3}}.\n\n'
+        'Use the next query {{1}}:\n\n'
+        '```sql\nSELECT subtitle\nFROM books;\n```\n\nThis returns subtitles {{3}}.\n\n'
+        'The title identifies the book {{3}}.\nThe data is shown as titles {{3}}.\n'
+        'Each title comes from the books table {{1}}.'
+    )
+    saved = _retain_verified_note_claims(draft, sources, {})
+    assert '```sql\nSELECT title\nFROM books;\n```' in saved
+    assert 'This returns titles [12:00]' in saved
+    assert 'subtitle' not in saved
+    assert 'Use the next query' not in saved
+    assert 'Always look' not in saved
+
+
+def test_notes_checks_table_names_in_row_changes_and_nested_queries():
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+
+    sources = {
+        "1": ('Delete the "created" row where "artist_id" matches the "id" from the "artists" table.', "[08:05]"),
+    }
+    draft = (
+        '# Removing a link\n\n'
+        '`DELETE FROM "created" WHERE "artist_id" = (SELECT "id" FROM "artists");` removes the link {{1}}.'
+    )
+    assert '[08:05]' in _render_note_evidence(draft, sources, source_ids_only=True)
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        _render_note_evidence(draft.replace('"artists"', '"artist"'), sources, source_ids_only=True)
+    sources["1"] = (sources["1"][0].replace('"artists"', '"artist"'), "[08:05]")
+    sources["2"] = ('FOREIGN KEY, artist_id, REFERENCES the "id" column in "artists."', "[08:05]")
+    with pytest.raises(InvalidNoteEvidence, match="nearby schema name artists"):
+        _render_note_evidence(
+            draft.replace('"artists"', '"artist"'), sources, source_ids_only=True, passage_chunks={"1": 0, "2": 0},
+        )
+    assert "[08:05]" in _render_note_evidence(
+        draft.replace("{{1}}", "{{1,2}}"), sources, source_ids_only=True, passage_chunks={"1": 0, "2": 0},
+    )
+
+
+def test_notes_render_cited_runnable_schema_and_view_examples():
+    import sqlite3
+
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+
+    sources = {
+        "1": ('Create the "visits" table with the "rider_id" column and an INTEGER type.', "[08:00]"),
+        "2": ('Create a view called "rider_visits" that selects the "rider_id" column from "visits".', "[09:00]"),
+    }
+    draft = (
+        "# Views\n\nCreate the visits table {{1}}:\n\n"
+        "```sql\nCREATE TABLE visits (\n    rider_id INTEGER\n);\n```\n\n"
+        "Create the rider visits view {{2}}:\n\n"
+        "```sql\nCREATE VIEW rider_visits AS\nSELECT rider_id FROM visits;\n```"
+    )
+    markdown = _render_note_evidence(draft, sources, source_ids_only=True)
+    with sqlite3.connect(":memory:") as db:
+        for statement in re.findall(r"```sql\n(.*?)\n```", markdown, re.S):
+            db.execute(statement)
+        db.execute("INSERT INTO visits VALUES (12)")
+        assert db.execute("SELECT rider_id FROM rider_visits").fetchall() == [(12,)]
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        _render_note_evidence(
+            draft.replace("SELECT rider_id FROM visits", "SELECT rider_count FROM visits"),
+            sources,
+            source_ids_only=True,
+        )
+
+
+@pytest.mark.parametrize("direct_markers", [False, True])
+def test_sql_notes_validate_statements_after_comments_in_both_formats(direct_markers):
+    import sqlite3
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence
+
+    source = 'Create the "visits" table with the "label" column, then insert the value [08:15]; pending.'
+    passages = {"3": (source, "[08:00]")}
+    marker = "{{3}}" if direct_markers else "{{7}}"
+    script = (
+        "-- Demonstration from the caption\n"
+        "CREATE TABLE visits (label TEXT);\n"
+        "/* Parameter example */ INSERT INTO visits VALUES ('[08:15]; pending');"
+    )
+
+    def draft(code):
+        markdown = f"# Setting up visits\n\nRun the shown statements {marker}:\n\n```sql\n{code}\n```"
+        if direct_markers:
+            return markdown
+        return json.dumps({"markdown": markdown, "evidence": [{"ref": 7, "passage": 3, "quote": source}]})
+
+    valid = _render_note_evidence(draft(script), passages, source_ids_only=direct_markers)
+    assert script in valid
+    with sqlite3.connect(":memory:") as db:
+        db.executescript(re.search(r"```sql\n(.*?)\n```", valid, re.S)[1])
+        assert db.execute("SELECT label FROM visits").fetchall() == [("[08:15]; pending",)]
+    invalid = script + "\n-- The fictitious table is not in the source.\nDELETE FROM visitors;"
+    with pytest.raises(InvalidNoteEvidence, match="identifier"):
+        _render_note_evidence(draft(invalid), passages, source_ids_only=direct_markers)
+
+
+def test_sqlite_notes_reject_reuse_and_orphan_claims():
+    import sqlite3
+    from backend.services.notes import InvalidNoteEvidence, _render_note_evidence, _retain_verified_note_claims
+
+    source = {
+        "1": ("SQLite demonstrates INTEGER PRIMARY KEY AUTOINCREMENT and the next automatic ID.", "[08:05]"),
+        "2": ("With foreign keys enabled, SQLite checks the reference when deleting a parent row.", "[09:00]"),
+    }
+    with sqlite3.connect(":memory:") as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executescript(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY AUTOINCREMENT);"
+            "CREATE TABLE child (parent_id REFERENCES parent(id) ON DELETE NO ACTION);"
+            "INSERT INTO parent VALUES (7); DELETE FROM parent WHERE id=7;"
+            "INSERT INTO parent VALUES (NULL); INSERT INTO child VALUES (8);"
+        )
+        assert db.execute("SELECT id FROM parent").fetchall() == [(8,)]
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            db.execute("DELETE FROM parent WHERE id=8")
+    claims = [
+        ("If the `id` column is defined with the `autoincrement` keyword in `CREATE TABLE`, "
+         "SQLite instead reuses an ID that is not currently used.", 1, "AUTOINCREMENT"),
+        ("`NO ACTION` allows deletion and leaves the foreign key value unchanged.", 2, "committed orphan"),
+        ("`NO ACTION`: deletion is allowed and nothing happens to the referencing row.", 2, "committed orphan"),
+        ("Specifying `AUTOINCREMENT` on `id INTEGER` instead reinserts an id that is not currently used.", 1, "AUTOINCREMENT"),
+        ("By default SQLite assigns highest existing id plus one, while `AUTOINCREMENT` could reuse id 3.", 1, "AUTOINCREMENT"),
+    ]
+    for claim, ref, message in claims:
+        with pytest.raises(InvalidNoteEvidence, match=message):
+            _render_note_evidence(f"# SQLite examples\n\n{claim} {{{{{ref}}}}}", source, source_ids_only=True)
+    valid = "# SQLite examples\n\nSQLite does not reuse a deleted ID with AUTOINCREMENT. {{1}}"
+    assert "[08:05]" in _render_note_evidence(valid, source, source_ids_only=True)
+    comparison = valid + (
+        "\n\n| SQLite operation | Behavior |\n| --- | --- |\n"
+        "| NO ACTION | Deletion is allowed and nothing happens to referencing rows {{2}} |\n"
+        "| Foreign keys | SQLite checks the reference when deleting a parent row {{2}} |"
+    )
+    with pytest.raises(InvalidNoteEvidence, match="committed orphan"):
+        _render_note_evidence(comparison, source, source_ids_only=True)
+    recovered = _retain_verified_note_claims(comparison, source, {})
+    assert "| SQLite operation | Behavior |\n| --- | --- |\n| Foreign keys |" in recovered
+    assert "Deletion is allowed" not in recovered
