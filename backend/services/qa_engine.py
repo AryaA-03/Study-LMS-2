@@ -8,11 +8,13 @@ import re
 import json
 import uuid
 import logging
+import sqlite3
 from typing import List, Dict, Any, Optional, Tuple
 
 from backend.infra.text_utils import parse_llm_json
 from backend.infra.llm_gateway import get_llm_gateway, has_configured_llm
 from backend.services.user_secrets import get_user_decrypted_secrets
+from backend.services.study_evidence import READING_SOURCE_TYPES, active_chunk_ids, reading_location_label, source_excerpt_path
 from backend.config import get_settings
 from backend.services.llm_cache import (
     compute_sha256,
@@ -21,6 +23,15 @@ from backend.services.llm_cache import (
 )
 
 logger = logging.getLogger("learn_lms.qa_engine")
+_WORDS = re.compile(r"[^\W_]+")
+
+
+def _query_words(query: str) -> list[str]:
+    words = _WORDS.findall(query)
+    stop_words = {"a", "an", "the", "is", "are", "be", "was", "will", "with", "can", "could",
+                  "do", "does", "how", "what", "which", "when", "why", "and", "or", "of", "to",
+                  "for", "in", "on", "it", "this", "that", "use"}
+    return list(dict.fromkeys(word for word in words if word.casefold() not in stop_words)) or words
 
 
 def chunk_text(text: str, chunk_size: int = 400, overlap: int = 50) -> List[str]:
@@ -46,98 +57,98 @@ def search_chunks_fts(
 ) -> List[Dict[str, Any]]:
     """Performs FTS5 BM25 search against indexed chunks for a course, optionally restricted to a lesson."""
     # Clean query for FTS5 match: keep alphanumeric words and join with OR
-    words = re.findall(r"[^\W_]+", query, re.UNICODE)
+    words = _query_words(query)
     if not words:
         return []
-    stop_words = {"a", "an", "the", "is", "are", "be", "was", "will", "with", "can", "could",
-                  "do", "does", "how", "what", "which", "when", "why", "and", "or", "of", "to",
-                  "for", "in", "on", "it", "this", "that", "use"}
-    words = list(dict.fromkeys(word for word in words if word.casefold() not in stop_words)) or words
 
     # SQLite FTS5 query: safely quote each word to prevent reserved token errors (e.g. NOT, NEAR, OR)
     fts_expr = " OR ".join(f'"{w}"' for w in words[:12])
 
-    cur = db_conn.cursor()
+    scope = """
+        LEFT JOIN sources s ON s.id = c.source_id AND s.course_id = c.course_id
+        LEFT JOIN lessons l ON l.id = c.lesson_id AND l.course_id = c.course_id
+        WHERE c.course_id = ?
+          AND (c.source_id IS NULL OR s.is_approved = 1)
+          AND (c.lesson_id IS NULL OR (l.is_excluded = 0 AND COALESCE(l.transcript_type, '') != 'structured_metadata'))
+          AND (? IS NULL OR EXISTS (
+              SELECT 1 FROM lessons target WHERE target.id = ? AND target.course_id = c.course_id AND target.is_excluded = 0
+          ))
+          AND (? IS NULL OR c.lesson_id = ? OR EXISTS (
+              SELECT 1 FROM lesson_supporting_sources link WHERE link.lesson_id = ? AND link.source_id = c.source_id
+          ))
+    """
+    parameters = (course_id, lesson_id, lesson_id, lesson_id, lesson_id, lesson_id)
+    columns = "c.id, c.source_id, c.lesson_id, c.start_sec, c.end_sec, c.content, s.title, s.source_type"
     try:
-        if lesson_id:
-            cur.execute(
-                """
-                SELECT c.id, c.source_id, c.lesson_id, c.start_sec, c.end_sec, c.content,
-                       s.title as source_title, s.source_type, bm25(chunks_fts) as rank
-                FROM chunks_fts f
-                JOIN chunks c ON f.id = c.id
-                LEFT JOIN sources s ON c.source_id = s.id
-                WHERE chunks_fts MATCH ? AND c.course_id = ? AND COALESCE((
-                    SELECT transcript_type FROM lessons WHERE id = c.lesson_id
-                ), '') != 'structured_metadata' AND c.lesson_id = ?
-                ORDER BY rank ASC
-                LIMIT ?;
-                """,
-                (fts_expr, course_id, lesson_id, limit)
-            )
-        else:
-            cur.execute(
-                """
-                SELECT c.id, c.source_id, c.lesson_id, c.start_sec, c.end_sec, c.content,
-                       s.title as source_title, s.source_type, bm25(chunks_fts) as rank
-                FROM chunks_fts f
-                JOIN chunks c ON f.id = c.id
-                LEFT JOIN sources s ON c.source_id = s.id
-                WHERE chunks_fts MATCH ? AND c.course_id = ? AND COALESCE((
-                    SELECT transcript_type FROM lessons WHERE id = c.lesson_id
-                ), '') != 'structured_metadata'
-                ORDER BY rank ASC
-                LIMIT ?;
-                """,
-                (fts_expr, course_id, limit)
-            )
-        rows = cur.fetchall()
-    except Exception as e:
-        logger.warning(f"FTS5 MATCH failed with '{fts_expr}': {e}; falling back to LIKE")
-        if lesson_id:
-            cur.execute(
-                """
-                SELECT c.id, c.source_id, c.lesson_id, c.start_sec, c.end_sec, c.content,
-                       s.title as source_title, s.source_type, 0.0 as rank
-                FROM chunks c
-                LEFT JOIN sources s ON c.source_id = s.id
-                WHERE c.course_id = ? AND COALESCE((
-                    SELECT transcript_type FROM lessons WHERE id = c.lesson_id
-                ), '') != 'structured_metadata' AND c.lesson_id = ? AND c.content LIKE ?
-                LIMIT ?;
-                """,
-                (course_id, lesson_id, f"%{words[0]}%", limit)
-            )
-        else:
-            cur.execute(
-                """
-                SELECT c.id, c.source_id, c.lesson_id, c.start_sec, c.end_sec, c.content,
-                       s.title as source_title, s.source_type, 0.0 as rank
-                FROM chunks c
-                LEFT JOIN sources s ON c.source_id = s.id
-                WHERE c.course_id = ? AND COALESCE((
-                    SELECT transcript_type FROM lessons WHERE id = c.lesson_id
-                ), '') != 'structured_metadata' AND c.content LIKE ?
-                LIMIT ?;
-                """,
-                (course_id, f"%{words[0]}%", limit)
-            )
-        rows = cur.fetchall()
+        rows = db_conn.execute(
+            f"""SELECT {columns}, bm25(chunks_fts) AS rank
+                FROM chunks_fts JOIN chunks c ON chunks_fts.id = c.id
+                {scope} AND chunks_fts MATCH ?
+                ORDER BY rank, c.chunk_index, c.id LIMIT ?""",
+            (*parameters, fts_expr, limit),
+        ).fetchall()
+    except sqlite3.OperationalError as error:
+        logger.warning("Notebook index search failed (%s). Trying source text.", type(error).__name__)
+        rows = db_conn.execute(
+            f"""SELECT {columns}, 0.0 AS rank FROM chunks c
+                {scope} AND c.content LIKE ?
+                ORDER BY c.chunk_index, c.id LIMIT ?""",
+            (*parameters, f"%{words[0]}%", limit),
+        ).fetchall()
 
     results: List[Dict[str, Any]] = []
     for r in rows:
+        source_title = r[6] or "Study Source"
+        if r[7] in READING_SOURCE_TYPES and (location := reading_location_label(r[5])):
+            source_title += f" · {location}"
         results.append({
             "id": r[0],
             "source_id": r[1] or "",
             "lesson_id": r[2] or "",
-            "start_sec": r[3],
+            "start_sec": None if r[7] in READING_SOURCE_TYPES else r[3],
             "end_sec": r[4],
             "content": r[5],
-            "source_title": r[6] or "Study Source",
+            "source_title": source_title,
             "source_type": r[7] or "youtube_video",
             "rank": r[8],
         })
     return results
+
+
+def _matching_excerpt(content: str, terms: set[str], limit: int = 220) -> str:
+    content = content.strip()
+    if len(content) <= limit:
+        return content
+
+    # Consider sentence boundaries and windows around the matching terms. Keep the
+    # original characters so the citation can be checked verbatim against the chunk.
+    boundaries = [0, *(match.end() for match in re.finditer(r"[.!?]\s+|\n", content))]
+    starts = [max(0, match.start() - limit // 3) for match in _WORDS.finditer(content)
+              if match.group().casefold() in terms]
+    candidates = []
+    for start in starts:
+        if start and not content[start - 1].isspace():
+            space = re.search(r"\s+", content[start:])
+            if space and space.end() < limit // 3:
+                start += space.end()
+        excerpt = content[start:start + limit]
+        complete = start + limit >= len(content)
+        if not complete and not content[start + limit].isspace() and not excerpt[-1].isspace():
+            parts = excerpt.rsplit(maxsplit=1)
+            if len(parts) == 2:
+                excerpt = parts[0]
+        candidates.append((excerpt, False, complete))
+    for start, end in zip(boundaries, [*boundaries[1:], len(content)]):
+        if end - start <= limit:
+            candidates.append((content[start:end], True, True))
+
+    best, _, complete = max(
+        candidates,
+        key=lambda candidate: (len(terms.intersection(word.casefold() for word in _WORDS.findall(candidate[0]))),
+                               candidate[1]),
+        default=(content[:limit], False, False),
+    )
+    return best.strip() + ("" if complete else "…")
 
 
 def format_no_key_answer(
@@ -156,7 +167,8 @@ def format_no_key_answer(
     lines: List[str] = ["These matching passages may help. Check the cited lesson for context.\n"]
     citations: List[Dict[str, Any]] = []
 
-    for i, c in enumerate(chunks[:4]):
+    terms = {word.casefold() for word in _query_words(query)[:12]}
+    for c in chunks[:4]:
         c_id = c["id"]
         source_name = c["source_title"]
         time_tag = ""
@@ -164,7 +176,7 @@ def format_no_key_answer(
             m, s = divmod(c["start_sec"], 60)
             time_tag = f" `[{m:02d}:{s:02d}]`"
 
-        excerpt = c["content"][:220].strip() + ("…" if len(c["content"]) > 220 else "")
+        excerpt = _matching_excerpt(c["content"], terms)
         lines.append(f"**From {source_name}{time_tag}:**")
         lines.append(f"> \"{excerpt}\" `[ref:{c_id}]`\n")
 
@@ -239,6 +251,8 @@ _UNBOUND_REFERENCE = re.compile(
     re.IGNORECASE,
 )
 
+_STALE_ANSWER = "The sources for this answer changed. Ask the question again to use the current sources."
+
 
 async def answer_course_question(
     db_conn, course_id: str, query: str, lesson_id: Optional[str] = None,
@@ -250,7 +264,7 @@ async def answer_course_question(
     settings = get_settings()
     signature = (course_id, lesson_id, query, configured, settings.ACTIVE_LLM_PROVIDER,
                  settings.GEMINI_MODEL, settings.GROQ_MODEL, settings.OPENROUTER_MODEL, settings.OLLAMA_MODEL, chunks)
-    prompt_hash = compute_sha256("qa-evidence-v4:" + json.dumps(signature, sort_keys=True, ensure_ascii=False))
+    prompt_hash = compute_sha256("qa-evidence-v5:" + json.dumps(signature, sort_keys=True, ensure_ascii=False))
     cached = get_cached_response(db_conn, prompt_hash)
     if _UNBOUND_REFERENCE.match(query.strip()):
         answer = 'What does “it” refer to? Name the item you mean so I can find the relevant source passage.'
@@ -264,13 +278,19 @@ async def answer_course_question(
         mode = "transcript" if chunks else "insufficient_evidence"
 
     answer = re.sub(r"`?\[ref:[^\]]+\]`?|\[chk_[\w-]+\]", "", answer).strip()
+    for citation in citations:
+        if citation.get("source_type") in READING_SOURCE_TYPES:
+            citation["source_href"] = source_excerpt_path(course_id, citation["chunk_id"])
+    cited_ids = {citation["chunk_id"] for citation in citations}
+    if cited_ids - active_chunk_ids(db_conn, course_id, cited_ids, lesson_id):
+        answer, citations, mode = _STALE_ANSWER, [], "insufficient_evidence"
     if not cached and mode in ("provider", "transcript"):
         set_cached_response(db_conn, prompt_hash, mode, json.dumps([answer, citations, mode]))
     thread_id = f"qa_{uuid.uuid4().hex[:12]}"
     db_conn.execute(
-        "INSERT INTO qa_threads (id, course_id, query, answer_markdown, citations_json, generation_mode) "
-        "VALUES (?, ?, ?, ?, ?, ?);",
-        (thread_id, course_id, query, answer, json.dumps(citations), mode),
+        "INSERT INTO qa_threads (id, course_id, query, answer_markdown, citations_json, generation_mode, lesson_id, scope) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+        (thread_id, course_id, query, answer, json.dumps(citations), mode, lesson_id, "lesson" if lesson_id else "course"),
     )
     db_conn.commit()
     return {"id": thread_id, "course_id": course_id, "query": query,
@@ -282,7 +302,7 @@ def get_course_qa_history(db_conn, course_id: str) -> List[Dict[str, Any]]:
     cur = db_conn.cursor()
     cur.execute(
         """
-        SELECT id, query, answer_markdown, citations_json, created_at, generation_mode
+        SELECT id, query, answer_markdown, citations_json, created_at, generation_mode, lesson_id
         FROM qa_threads
         WHERE course_id = ?
         ORDER BY created_at ASC;
@@ -294,15 +314,19 @@ def get_course_qa_history(db_conn, course_id: str) -> List[Dict[str, Any]]:
     for r in rows:
         citations = []
         try:
-            citations = json.loads(r[3])
-        except Exception:
+            stored = json.loads(r[3])
+            if isinstance(stored, list):
+                citations = [citation for citation in stored if isinstance(citation, dict) and isinstance(citation.get("chunk_id"), str)]
+        except (TypeError, ValueError):
             pass
+        cited_ids = {citation["chunk_id"] for citation in citations}
+        stale = bool(cited_ids - active_chunk_ids(db_conn, course_id, cited_ids, r[6]))
         threads.append({
             "id": r[0],
             "query": r[1],
-            "answer_markdown": r[2],
-            "citations": citations,
+            "answer_markdown": _STALE_ANSWER if stale else r[2],
+            "citations": [] if stale else citations,
             "created_at": r[4],
-            "generation_mode": r[5]
+            "generation_mode": "insufficient_evidence" if stale else r[5],
         })
     return threads

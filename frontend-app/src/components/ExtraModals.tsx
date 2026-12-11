@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CheckSquare, Command, Layers, Loader2, Search, Square, X } from 'lucide-react';
-import { api, Lesson } from '../api/client';
+import { api, Lesson, SourceItem } from '../api/client';
 
 /* ================= CURRICULUM DRAWER (INSPECT & FILTER ALL PLAYLIST VIDEOS) ================= */
 export const CurriculumDrawerModal: React.FC<{
@@ -167,14 +167,35 @@ export const CurriculumDrawerModal: React.FC<{
 export const EditLessonModal: React.FC<{
   courseId: string;
   lesson: Lesson;
+  sources: SourceItem[];
   onClose: () => void;
   onSaved: () => void;
   onToast: (msg: string) => void;
-}> = ({ courseId, lesson, onClose, onSaved, onToast }) => {
+}> = ({ courseId, lesson, sources, onClose, onSaved, onToast }) => {
   const [title, setTitle] = useState(lesson.title || '');
   const [chapter, setChapter] = useState(lesson.chapter_title || '');
   const [priority, setPriority] = useState(lesson.priority || 'core');
   const [saving, setSaving] = useState(false);
+  const [supporting, setSupporting] = useState<string[] | null>(null);
+  const [suggestions, setSuggestions] = useState(new Map<string, string>());
+  const [sourcesError, setSourcesError] = useState(false);
+  const available = sources.filter((source) =>
+    source.id !== lesson.source_id && source.is_approved &&
+    ['pdf', 'web_page', 'web', 'url', 'text', 'markdown', 'presentation', 'image'].includes(source.source_type),
+  ).sort((a, b) => Number(suggestions.has(b.id)) - Number(suggestions.has(a.id)));
+
+  useEffect(() => {
+    let current = true;
+    api.getSupportingSources(courseId, lesson.id).then((value) => {
+      if (current) {
+        setSupporting(value.source_ids);
+        setSuggestions(new Map(Object.entries(value.suggestions ?? {})));
+      }
+    }).catch(() => {
+      if (current) setSourcesError(true);
+    });
+    return () => { current = false; };
+  }, [courseId, lesson.id]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -184,6 +205,7 @@ export const EditLessonModal: React.FC<{
         chapter_title: chapter.trim(),
         priority,
       });
+      if (supporting !== null) await api.updateSupportingSources(courseId, lesson.id, supporting);
       onToast('Lesson updated');
       onSaved();
       onClose();
@@ -197,7 +219,7 @@ export const EditLessonModal: React.FC<{
   return (
     <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]" onClick={onClose}>
       <div role="dialog" aria-label="Edit Lesson Details" aria-modal="true"
-        className="w-full max-w-md rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 shadow-2xl space-y-3 text-xs"
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 shadow-2xl space-y-3 text-xs"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -239,6 +261,30 @@ export const EditLessonModal: React.FC<{
           </select>
         </div>
 
+        {available.length > 0 && (
+          <fieldset className="space-y-2 text-sm">
+            <legend className="font-semibold">Supporting sources</legend>
+            <p className="text-[var(--fg-secondary)]">Include these readings when making notes and new quizzes for this lesson.</p>
+            {sourcesError ? <p role="status">Could not load supporting sources.</p> : available.map((source) => (
+              <label key={source.id} className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={supporting?.includes(source.id) ?? false}
+                  disabled={supporting === null || (supporting.length >= 12 && !supporting.includes(source.id))}
+                  onChange={(event) => setSupporting((current) => event.target.checked
+                    ? [...(current || []), source.id]
+                    : (current || []).filter((id) => id !== source.id))}
+                />
+                <span>
+                  {source.title}
+                  {suggestions.has(source.id) && (
+                    <span className="block text-[var(--fg-secondary)]">Suggested · {suggestions.get(source.id)}</span>
+                  )}
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" onClick={onClose} className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 font-semibold text-[var(--fg-secondary)]">
             Cancel

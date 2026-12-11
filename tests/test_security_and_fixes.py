@@ -26,13 +26,13 @@ class TestPhase0To2Fixes(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def test_01_migrations_001_to_010_and_idempotency(self):
+    def test_01_migrations_001_to_019_and_idempotency(self):
         from backend.migrations.runner import apply_migrations, create_verified_online_backup
         import backend.migrations.runner as runner_mod
 
         runner_mod.BACKUPS_DIR = self.backups_dir
         applied = apply_migrations(self.db_path)
-        self.assertEqual(applied, 15)
+        self.assertEqual(applied, 19)
         reapplied = apply_migrations(self.db_path)
         self.assertEqual(reapplied, 0)
 
@@ -40,15 +40,19 @@ class TestPhase0To2Fixes(unittest.TestCase):
         conn = sqlite3.connect(str(self.db_path))
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("jobs", tables)
+        self.assertIn("lesson_supporting_sources", tables)
         triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         self.assertIn("trg_chunks_update_fts", triggers)
         self.assertIn("trg_chunks_delete_fts", triggers)
+        self.assertIn("trg_lesson_supporting_sources_delete", triggers)
 
         # Verify owner_id column exists on courses
         cols = {r[1] for r in conn.execute("PRAGMA table_info(courses)")}
         self.assertIn("owner_id", cols)
         qa_cols = {r[1] for r in conn.execute("PRAGMA table_info(qa_threads)")}
         self.assertIn("generation_mode", qa_cols)
+        quiz_cols = {r[1] for r in conn.execute("PRAGMA table_info(quizzes)")}
+        self.assertIn("study_source_revision", quiz_cols)
 
         # Verify online WAL backup produces integrity_check = ok
         backup_out = self.backups_dir / "verified_online.db"

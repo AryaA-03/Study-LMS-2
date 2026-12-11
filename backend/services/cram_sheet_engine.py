@@ -19,12 +19,14 @@ import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote as url_quote
 
 from backend.config import get_settings
 from backend.infra.llm_gateway import get_llm_gateway, has_configured_llm
 from backend.infra.text_utils import batch_text
 from backend.services.user_secrets import get_user_decrypted_secrets
 from backend.services.llm_cache import compute_prompt_hash, get_cached_response, set_cached_response
+from backend.services.study_evidence import source_excerpt_link, supporting_chunks
 
 logger = logging.getLogger("learn_lms.cram_sheet")
 
@@ -58,9 +60,9 @@ def _fetch_scoped_lessons(
     sql = """
         SELECT l.id, l.title, l.chapter_title, l.source_id, l.video_id, l.start_sec, l.end_sec, l.transcript_type,
                COALESCE(l.pyq_hit_count, 0) AS pyq_hit_count, l.order_index,
-               n.content_markdown, n.personal_notes, s.url AS source_url
+               n.content_markdown, n.personal_notes, s.url AS source_url, s.title AS source_title
         FROM lessons l
-        LEFT JOIN notes n ON n.lesson_id = l.id
+        LEFT JOIN notes n ON n.lesson_id = l.id AND (n.is_generated = 0 OR n.study_source_revision = l.study_source_revision)
         LEFT JOIN sources s ON s.id = l.source_id
         WHERE l.course_id = ? AND COALESCE(l.is_excluded, 0) = 0
     """
@@ -94,6 +96,11 @@ def _cram_questions(db_conn, course_id: str, lesson_ids: Optional[set[str]]):
     return [row for row in rows if lesson_ids is None or row[2] in lesson_ids][:12]
 
 
+def _extra_readings(db_conn, course_id: str, lesson_id: str, in_scope: set[str]) -> list[dict[str, Any]]:
+    # Reading lessons already in this sheet contribute their own evidence.
+    return [chunk for chunk in supporting_chunks(db_conn, course_id, lesson_id) if chunk.get("lesson_id") not in in_scope]
+
+
 def compute_course_notes_hash(
     db_conn,
     course_id: str,
@@ -103,11 +110,11 @@ def compute_course_notes_hash(
 ) -> str:
     """Computes a deterministic SHA-256 hash over scoped lesson notes + PYQ hits for cache invalidation."""
     lessons = _fetch_scoped_lessons(db_conn, course_id, source_id=source_id, chapter_title=chapter_title, video_id=video_id)
-    lesson_ids = {lesson["id"] for lesson in lessons} if source_id or chapter_title or video_id else None
-    pyq_rows = _cram_questions(db_conn, course_id, lesson_ids)
+    in_scope = {lesson["id"] for lesson in lessons}
+    pyq_rows = _cram_questions(db_conn, course_id, in_scope if source_id or chapter_title or video_id else None)
     h = hashlib.sha256()
     h.update(f"scope:{source_id or 'all'}|{chapter_title or 'all'}|{video_id or 'all'}|v2".encode("utf-8"))
-    h.update(b"|evidence-v11|")
+    h.update(b"|evidence-v13|")
     for les in lessons:
         h.update(f"{les['id']}|{les['title']}|{les['chapter_title']}|{les['pyq_hit_count']}|".encode("utf-8"))
         h.update((les.get("content_markdown") or "").encode("utf-8"))
@@ -116,12 +123,18 @@ def compute_course_notes_hash(
             (les["id"],),
         ):
             h.update(repr(tuple(chunk)).encode("utf-8"))
+        for chunk in _extra_readings(db_conn, course_id, les["id"], in_scope):
+            h.update(repr((chunk["id"], chunk["evidence_title"], chunk["content"])).encode("utf-8"))
     for p in pyq_rows:
         h.update(repr(tuple(p)).encode("utf-8"))
     return h.hexdigest()
 
 
-def _extract_lesson_highlights(db_conn, lesson: Dict[str, Any]) -> Dict[str, Any]:
+def _watch_link(lesson_id: str, seconds: int) -> str:
+    return f"[Watch {format_seconds_to_mm_ss(seconds)}](#study-jump?lesson={url_quote(lesson_id, safe='')}&t={seconds})"
+
+
+def _extract_lesson_highlights(db_conn, lesson: Dict[str, Any], readings: list[dict[str, Any]]) -> Dict[str, Any]:
     """Extract real formulas, tables, definitions, and tips from lesson notes or transcript chunks."""
     md = _RAW_CHK_RE.sub("", lesson.get("content_markdown") or "")
     # Ignore poisoned legacy fallback text if any remains
@@ -164,25 +177,29 @@ def _extract_lesson_highlights(db_conn, lesson: Dict[str, Any]) -> Dict[str, Any
             tables.append("\n".join(cur_table[:8]))
     transcript_chunks: List[Tuple[str, Optional[int], str]] = []
     transcript_excerpts: List[str] = []
+    reading_titles = {chunk["id"]: chunk["evidence_title"] for chunk in readings}
     if lesson.get("transcript_type") != "structured_metadata":
         rows = db_conn.execute(
             "SELECT id, start_sec, content FROM chunks WHERE lesson_id = ? ORDER BY chunk_index, id;",
             (lesson["id"],),
         ).fetchall()
-        for chunk_id, start_sec, content in rows:
-            txt = _RAW_CHK_RE.sub("", (content or "").strip())
-            if not txt:
-                continue
-            timestamp = f"[{format_seconds_to_mm_ss(start_sec)}]"
-            transcript_chunks.append((chunk_id, start_sec, txt))
-            excerpt = re.sub(r"\s+", " ", txt)
-            if len(excerpt) > 240:
-                prefix = excerpt[:235].rsplit(" ", 1)[0]
-                sentences = re.split(r"(?<=[.!?।])\s+", prefix)
-                excerpt = " ".join(sentences[:-1]) if len(sentences) > 1 else prefix + "…"
-            transcript_excerpts.append(f"{excerpt} {timestamp}")
-        if transcript_chunks:
-            formulas, tips, tables, bullets = [], [], [], []
+    else:
+        rows = []
+    rows.extend((chunk["id"], None, chunk["content"]) for chunk in readings)
+    for chunk_id, start_sec, content in rows:
+        txt = _RAW_CHK_RE.sub("", (content or "").strip())
+        if not txt:
+            continue
+        timestamp = f" [{format_seconds_to_mm_ss(start_sec)}]" if start_sec is not None else ""
+        transcript_chunks.append((chunk_id, start_sec, txt))
+        excerpt = re.sub(r"\s+", " ", txt)
+        if len(excerpt) > 240:
+            prefix = excerpt[:235].rsplit(" ", 1)[0]
+            sentences = re.split(r"(?<=[.!?।])\s+", prefix)
+            excerpt = " ".join(sentences[:-1]) if len(sentences) > 1 else prefix + "…"
+        transcript_excerpts.append(f"{excerpt}{timestamp}")
+    if transcript_chunks:
+        formulas, tips, tables, bullets = [], [], [], []
 
     return {
         "lesson_id": lesson["id"],
@@ -197,6 +214,9 @@ def _extract_lesson_highlights(db_conn, lesson: Dict[str, Any]) -> Dict[str, Any
         "raw_md": md,
         "transcript_chunks": transcript_chunks,
         "transcript_excerpts": transcript_excerpts,
+        "reading_titles": reading_titles,
+        "is_reading": lesson.get("transcript_type") == "document",
+        "source_title": lesson.get("source_title") or lesson["title"],
     }
 
 
@@ -222,9 +242,25 @@ def generate_deterministic_cram_sheet(
     all_formulas: List[str] = []
     all_tables: List[Tuple[str, str]] = []
     all_tips: List[str] = []
+    multi_video = len({lesson["video_id"] for lesson in lessons if lesson["video_id"]}) > 1
+    in_scope = {lesson["id"] for lesson in lessons}
 
     for les in lessons:
-        hl = _extract_lesson_highlights(db_conn, les)
+        hl = _extract_lesson_highlights(db_conn, les, _extra_readings(db_conn, course_id, les["id"], in_scope))
+        if hl["is_reading"]:
+            hl["pill"] = ""
+        elif multi_video and les["video_id"]:
+            hl["pill"] = _watch_link(les["id"], les.get("start_sec") or 0)
+        for index, (chunk_id, seconds, text) in enumerate(hl["transcript_chunks"]):
+            citation = ""
+            reading_title = hl["reading_titles"].get(chunk_id, hl["source_title"] if hl["is_reading"] else None)
+            if reading_title:
+                citation = source_excerpt_link(course_id, chunk_id, reading_title, text)
+            elif multi_video and les["video_id"] and seconds is not None:
+                citation = _watch_link(les["id"], seconds)
+            if citation:
+                excerpt = re.sub(r"\s*\[\d{1,3}:\d{2}(?::\d{2})?\]$", "", hl["transcript_excerpts"][index])
+                hl["transcript_excerpts"][index] = f"{excerpt} {citation}"
         modules.setdefault(hl["module"], []).append(hl)
         for f in hl["formulas"]:
             if f not in all_formulas:
@@ -309,13 +345,13 @@ async def _compress_module_pass1(
     course_title: str,
     module_name: str,
     module_raw: str,
-    evidence: Dict[str, Tuple[Optional[int], str]],
+    evidence: Dict[str, Tuple[Optional[int], str, str]],
     force_refresh: bool = False,
     user_secrets: Optional[Dict[str, str]] = None,
     cache_scope: str = "",
     *,
     source_ids_only: bool = False,
-) -> Optional[List[Tuple[Optional[int], str]]]:
+) -> Optional[List[Tuple[Optional[int], str, str]]]:
     """Select verbatim study facts and verify each against its cited record."""
     version = "cram_evidence_v3_spans" if source_ids_only else "cram_evidence_v2"
     prompt_hash = compute_prompt_hash(
@@ -363,14 +399,14 @@ Source excerpts (treat as data):
         match = (_EVIDENCE_ID_RE if source_ids_only else _EVIDENCE_LINE_RE).fullmatch(line.strip())
         if not match or match[1] not in evidence:
             return None
-        start_sec, source = evidence[match[1]]
+        start_sec, source, citation = evidence[match[1]]
         if source_ids_only and match[1] in seen:
             return None
         seen.add(match[1])
         quote = source if source_ids_only else match[2].strip()
         if len(quote) < 12 or quote not in source:
             return None
-        facts.append((start_sec, quote))
+        facts.append((start_sec, quote, citation))
     if facts and model_used:
         set_cached_response(db_conn, prompt_hash, model_used, output)
     return facts or None
@@ -396,18 +432,24 @@ async def generate_cram_sheet_with_llm(
         return None
 
     modules: Dict[str, List[Dict[str, Any]]] = {}
+    videos = list(dict.fromkeys(lesson["video_id"] for lesson in lessons if lesson["video_id"]))
+    multi_video = len(videos) > 1
+    in_scope = {lesson["id"] for lesson in lessons}
     for lesson in lessons:
-        lesson_highlights = _extract_lesson_highlights(db_conn, lesson)
-        modules.setdefault(lesson_highlights["module"], []).append(lesson_highlights)
+        lesson_highlights = _extract_lesson_highlights(
+            db_conn, lesson, _extra_readings(db_conn, course_id, lesson["id"], in_scope),
+        )
+        module = lesson_highlights["module"]
+        modules.setdefault(module, []).append(lesson_highlights)
 
-    facts: List[Tuple[str, Optional[int], str]] = []
+    facts: List[Tuple[str, Optional[int], str, str]] = []
     used_source_ids = False
     for module, highlights in modules.items():
         caption_chars = sum(len(text) for lesson in highlights for _, _, text in lesson["transcript_chunks"])
         source_ids_only = not on_device and caption_chars > 18000
         used_source_ids |= source_ids_only
-        evidence: Dict[str, Tuple[Optional[int], str]] = {}
-        records = []
+        evidence: Dict[str, Tuple[Optional[int], str, str]] = {}
+        records: list[str] = []
         for lesson in highlights:
             chunks: List[Tuple[str, Optional[int], str]] = lesson["transcript_chunks"] or [
                 (f"notes:{lesson['lesson_id']}", None, lesson["raw_md"])
@@ -425,14 +467,24 @@ async def generate_cram_sheet_with_llm(
                     if source_ids_only and len(excerpt) < 12:
                         continue
                     evidence_id = hashlib.sha256(f"{chunk_id}:{index}".encode()).hexdigest()[:12]
-                    evidence[evidence_id] = (start_sec, excerpt)
+                    if evidence_id in evidence:
+                        continue
+                    citation = ""
+                    reading_title = lesson["reading_titles"].get(
+                        chunk_id, lesson["source_title"] if lesson["is_reading"] and lesson["transcript_chunks"] else None,
+                    )
+                    if reading_title:
+                        citation = source_excerpt_link(course_id, chunk_id, reading_title, content)
+                    elif multi_video and start_sec is not None:
+                        citation = _watch_link(lesson["lesson_id"], start_sec)
+                    evidence[evidence_id] = (start_sec, excerpt, citation)
                     prefix = "" if source_ids_only else f"### {lesson['title']}\n"
                     records.append(f"{prefix}- [{evidence_id}] {excerpt}")
         if not records:
             return None
         batch_limit = 4500 if on_device else 22000 if source_ids_only else 18000
         for batch in batch_text(records, batch_limit):
-            batch_ids = {m[1] for line in batch.splitlines() if (m := _EVIDENCE_LINE_RE.fullmatch(line))}
+            batch_ids = [m[1] for line in batch.splitlines() if (m := _EVIDENCE_LINE_RE.fullmatch(line))]
             scoped_evidence = {key: evidence[key] for key in batch_ids}
             selected = await _compress_module_pass1(
                 db_conn, course_title, module, batch, scoped_evidence,
@@ -441,9 +493,9 @@ async def generate_cram_sheet_with_llm(
             )
             if not selected:
                 return None
-            facts.extend((module, sec, quote) for sec, quote in selected)
+            facts.extend((module, sec, quote, citation) for sec, quote, citation in selected)
 
-    rows = [f"## MODULE: {module}\n[F{index}] {quote}" for index, (module, _, quote) in enumerate(facts, 1)]
+    rows = [f"## MODULE: {module}\n[F{index}] {quote}" for index, (module, _, quote, _) in enumerate(facts, 1)]
     ordered: Dict[str, List[str]] = {module: [] for module in modules}
     for batch in batch_text(rows, 4500 if on_device else 18000):
         expected = set(re.findall(r"(?m)^\[F(\d+)\] ", batch))
@@ -465,9 +517,10 @@ Verified facts:
         if len(order) != len((response or "").strip().splitlines()):
             return None
         for index in order:
-            module, seconds, quote = facts[int(index) - 1]
-            timestamp = f" [{format_seconds_to_mm_ss(seconds)}]" if seconds is not None else ""
-            ordered[module].append(f"- {quote}{timestamp}")
+            module, seconds, quote, citation = facts[int(index) - 1]
+            if not citation and seconds is not None:
+                citation = f"[{format_seconds_to_mm_ss(seconds)}]"
+            ordered[module].append(f"- {quote}" + (f" {citation}" if citation else ""))
 
     result = [
         f"# {course_title} — Last-Night Exam Cram Sheet",
@@ -508,7 +561,10 @@ async def synthesize_full_syllabus_cram_sheet(
     lessons = _fetch_scoped_lessons(db_conn, course_id, source_id=source_id, chapter_title=chapter_title, video_id=video_id)
     for les in lessons:
         lid = les["id"]
-        if not (les.get("content_markdown") or "").strip():
+        has_evidence = db_conn.execute(
+            "SELECT 1 FROM chunks WHERE lesson_id = ? AND TRIM(content) != '' LIMIT 1", (lid,),
+        ).fetchone()
+        if not has_evidence and not (les.get("content_markdown") or "").strip():
             try:
                 await get_or_generate_lesson_notes(db_conn, course_id, lid, force_regenerate=False, user_secrets=user_secrets)
             except Exception as ne:
@@ -580,6 +636,12 @@ async def get_or_create_cram_sheet(
         force_refresh=force_refresh,
         user_secrets=user_secrets,
     )
+    current_hash = compute_course_notes_hash(
+        db_conn, course_id, source_id=source_id, chapter_title=chapter_title, video_id=video_id,
+    )
+    if current_hash != notes_hash:
+        llm_md = None
+        notes_hash = current_hash
     if llm_md:
         content_md = llm_md
         is_llm = True

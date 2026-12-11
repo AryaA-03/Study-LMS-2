@@ -16,10 +16,25 @@ from backend.models.schemas import (
     QuizSubmitResponse,
 )
 from backend.services.quiz_engine import create_and_store_quiz, grade_and_apply_mastery
+from backend.services.study_evidence import active_chunk_ids
 from backend.routers.schedule import trigger_course_reflow
 
 logger = logging.getLogger("learn_lms.quizzes_router")
 router = APIRouter(prefix="/api/courses/{course_id}/quizzes", tags=["quizzes"], dependencies=[Depends(get_current_user), Depends(require_course_owner)])
+
+
+def _current_questions(db: sqlite3.Connection, course_id: str, quiz: sqlite3.Row) -> list[dict[str, Any]] | None:
+    if quiz["lesson_id"]:
+        lesson = db.execute(
+            "SELECT study_source_revision FROM lessons WHERE id = ? AND course_id = ? AND is_excluded = 0",
+            (quiz["lesson_id"], course_id),
+        ).fetchone()
+        if not lesson or lesson[0] != quiz["study_source_revision"]:
+            return None
+    questions = json.loads(quiz["questions_json"])
+    evidence = {q["chunk_id"] for q in questions
+                if not q["chunk_id"].startswith(("syllabus_", "chk_les_", "chk_synthetic_"))}
+    return None if evidence - active_chunk_ids(db, course_id, evidence) else questions
 
 
 @router.post("/generate", response_model=QuizResponse)
@@ -31,6 +46,11 @@ def generate_quiz(
     course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
+    if req.lesson_id and not db.execute(
+        "SELECT 1 FROM lessons WHERE id = ? AND course_id = ? AND is_excluded = 0",
+        (req.lesson_id, course_id),
+    ).fetchone():
+        raise HTTPException(status_code=404, detail="Lesson not found in this course")
 
     try:
         quiz_data = create_and_store_quiz(
@@ -45,6 +65,9 @@ def generate_quiz(
         logger.error(f"Quiz generation failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to generate quiz: {str(e)}")
 
+    saved = db.execute("SELECT * FROM quizzes WHERE id = ? AND course_id = ?", (quiz_data["id"], course_id)).fetchone()
+    if saved and _current_questions(db, course_id, saved) is None:
+        raise HTTPException(status_code=409, detail="Quiz sources changed. Generate a new quiz.")
     return quiz_data
 
 
@@ -59,14 +82,15 @@ def get_quiz(
     if not row:
         raise HTTPException(status_code=404, detail="Quiz not found")
 
-    questions = json.loads(row["questions_json"])
+    questions = _current_questions(db, course_id, row)
     return {
         "id": row["id"],
         "course_id": row["course_id"],
         "lesson_id": row["lesson_id"],
         "quiz_type": row["quiz_type"],
         "title": row["title"],
-        "questions": questions,
+        "questions": questions or [],
+        "needs_refresh": questions is None,
         "score": row["score"],
         "passed": bool(row["passed"]),
         "time_taken_seconds": row["time_taken_seconds"] if "time_taken_seconds" in row.keys() else None,
@@ -84,10 +108,14 @@ def submit_quiz(
     course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
-    q_exists = db.execute("SELECT 1 FROM quizzes WHERE id = ? AND course_id = ?;", (quiz_id, course_id)).fetchone()
+    q_exists = db.execute("SELECT * FROM quizzes WHERE id = ? AND course_id = ?;", (quiz_id, course_id)).fetchone()
     if not q_exists:
         raise HTTPException(status_code=404, detail="Quiz not found in this course")
+    def validate_sources() -> None:
+        if _current_questions(db, course_id, q_exists) is None:
+            raise HTTPException(status_code=409, detail="Quiz sources changed. Generate a new quiz.")
 
+    validate_sources()
     try:
         result = grade_and_apply_mastery(
             conn=db,
@@ -95,6 +123,7 @@ def submit_quiz(
             user_answers=req.answers,
             short_answers=req.short_answers,
             time_taken_seconds=req.time_taken_seconds,
+            validate_sources=validate_sources,
         )
 
         schedule_updated = False
@@ -124,6 +153,8 @@ def submit_quiz(
         result["diff_summary"] = diff_summary
 
         return result
+    except HTTPException:
+        raise
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
     except Exception as e:
@@ -151,13 +182,15 @@ def list_quizzes(
     rows = db.execute(query, params).fetchall()
     results = []
     for r in rows:
+        questions = _current_questions(db, course_id, r)
         results.append({
             "id": r["id"],
             "course_id": r["course_id"],
             "lesson_id": r["lesson_id"],
             "quiz_type": r["quiz_type"],
             "title": r["title"],
-            "questions": json.loads(r["questions_json"]),
+            "questions": questions or [],
+            "needs_refresh": questions is None,
             "score": r["score"],
             "passed": bool(r["passed"]),
             "time_taken_seconds": r["time_taken_seconds"] if "time_taken_seconds" in r.keys() else None,

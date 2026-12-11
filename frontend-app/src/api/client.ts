@@ -119,6 +119,7 @@ export interface QACitation {
   timestamp_label?: string;
   lesson_id?: string;
   lesson_title?: string;
+  source_href?: string | null;
 }
 
 export interface QAItem {
@@ -153,6 +154,7 @@ export interface QuizQuestion {
   timestamp_str?: string;
   source_timestamp_sec?: number;
   lesson_id?: string;
+  source_href?: string | null;
 }
 
 export interface Quiz {
@@ -162,6 +164,7 @@ export interface Quiz {
   quiz_type: string;
   title?: string;
   questions: QuizQuestion[];
+  needs_refresh?: boolean;
   score?: number;
   completed_at?: string;
 }
@@ -193,6 +196,7 @@ export interface Flashcard {
   back: string;
   due_date?: string;
   source_timestamp_sec?: number;
+  source_href?: string;
   state?: number;
   reps?: number;
 }
@@ -218,6 +222,7 @@ export interface CramSheet {
   id?: string;
   course_id: string;
   content_markdown: string;
+  download_markdown?: string | null;
   is_generated_by_llm?: boolean;
   cached?: boolean;
   updated_at?: string;
@@ -351,6 +356,14 @@ export const api = {
 
   // Lessons & Syllabus
   listLessons: (courseId: string) => request<Lesson[]>(`/api/courses/${courseId}/lessons`),
+  getSupportingSources: (courseId: string, lessonId: string) =>
+    request<{ source_ids: string[]; suggestions: Record<string, string> }>(
+      `/api/courses/${courseId}/lessons/${lessonId}/supporting-sources`,
+    ),
+  updateSupportingSources: (courseId: string, lessonId: string, source_ids: string[]) =>
+    request<{ source_ids: string[] }>(`/api/courses/${courseId}/lessons/${lessonId}/supporting-sources`, {
+      method: 'PUT', body: JSON.stringify({ source_ids }),
+    }),
   updateLesson: (courseId: string, lessonId: string, payload: Partial<Lesson>) =>
     request<Lesson>(`/api/courses/${courseId}/lessons/${lessonId}`, {
       method: 'PATCH',

@@ -16,12 +16,14 @@ from backend.models.schemas import (
     FlashcardCountsResponse,
 )
 from backend.services.fsrs_engine import (
+    attach_flashcard_sources,
     calculate_target_retention,
     create_flashcard,
     review_flashcard,
     get_due_flashcards,
     get_flashcard_counts,
 )
+from backend.services.study_evidence import active_chunk_ids
 
 logger = logging.getLogger("learn_lms.flashcards_router")
 router = APIRouter(prefix="/api/courses/{course_id}/flashcards", tags=["flashcards"], dependencies=[Depends(get_current_user), Depends(require_course_owner)])
@@ -67,8 +69,7 @@ def list_all_flashcards(
         return get_due_flashcards(conn=db, course_id=course_id, lesson_id=lesson_id, as_of=None, limit=limit)
     rows = db.execute(
         """
-        SELECT f.*, c.start_sec AS source_timestamp_sec FROM flashcards f
-        LEFT JOIN chunks c ON c.id = f.chunk_id AND c.course_id = f.course_id AND c.lesson_id = f.lesson_id
+        SELECT f.* FROM flashcards f
         WHERE f.course_id = ? AND (? IS NULL OR f.lesson_id = ?) ORDER BY f.due_date ASC LIMIT ?
         """,
         (course_id, lesson_id, lesson_id, limit),
@@ -80,7 +81,7 @@ def list_all_flashcards(
         d.setdefault("state_name", state_map.get(int(d.get("state") or 0), "New"))
         d.setdefault("interval_previews", {})
         result.append(d)
-    return result
+    return attach_flashcard_sources(db, course_id, result)
 
 
 @router.post("", response_model=FlashcardResponse)
@@ -92,6 +93,12 @@ def add_flashcard(
     course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
+    if req.lesson_id and not db.execute(
+        "SELECT 1 FROM lessons WHERE id = ? AND course_id = ? AND is_excluded = 0", (req.lesson_id, course_id),
+    ).fetchone():
+        raise HTTPException(status_code=404, detail="Lesson not found in this course")
+    if req.chunk_id and req.chunk_id not in active_chunk_ids(db, course_id, {req.chunk_id}):
+        raise HTTPException(status_code=404, detail="Flashcard source not found in this course")
 
     try:
         card = create_flashcard(
@@ -103,7 +110,7 @@ def add_flashcard(
             chunk_id=req.chunk_id,
             source_quote=req.source_quote,
         )
-        return card
+        return attach_flashcard_sources(db, course_id, [card])[0]
     except Exception as e:
         logger.error(f"Failed to create flashcard: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to create flashcard: {str(e)}")
@@ -116,19 +123,22 @@ def review_card(
     req: FlashcardReviewRequest,
     db: sqlite3.Connection = Depends(get_db),
 ):
-    course = db.execute("SELECT * FROM courses WHERE id = ?;", (course_id,)).fetchone()
-    if not course:
-        raise HTTPException(status_code=404, detail="Course not found")
+    card = db.execute(
+        """SELECT c.target_date FROM flashcards f JOIN courses c ON c.id = f.course_id
+           WHERE f.id = ? AND c.id = ?""", (card_id, course_id),
+    ).fetchone()
+    if not card:
+        raise HTTPException(status_code=404, detail="Flashcard not found in this course")
 
     try:
         card_data, interval_str = review_flashcard(
             conn=db,
             card_id=card_id,
             rating=req.rating,
-            exam_date=course["target_date"],
+            exam_date=card["target_date"],
         )
         return {
-            "card": card_data,
+            "card": attach_flashcard_sources(db, course_id, [card_data])[0],
             "next_interval_str": interval_str,
         }
     except ValueError as ve:
@@ -181,7 +191,7 @@ def update_flashcard(
     _raw_state = int(row_dict.get("state") or 0)
     state_enum = fsrs.State(_raw_state) if _raw_state in (1, 2, 3) else fsrs.State.Learning
 
-    return {
+    result = {
         "id": row_dict["id"],
         "course_id": row_dict["course_id"],
         "lesson_id": row_dict.get("lesson_id"),
@@ -197,6 +207,7 @@ def update_flashcard(
         "source_quote": row_dict.get("source_quote"),
         "interval_previews": intervals,
     }
+    return attach_flashcard_sources(db, course_id, [result])[0]
 
 
 @router.delete("/{card_id}")
@@ -222,7 +233,7 @@ def generate_lesson_flashcards_endpoint(
     from backend.services.fsrs_engine import generate_concept_flashcards
 
     lesson = db.execute(
-        "SELECT id, title FROM lessons WHERE id = ? AND course_id = ?;",
+        "SELECT id, title FROM lessons WHERE id = ? AND course_id = ? AND is_excluded = 0;",
         (lesson_id, course_id),
     ).fetchone()
     if not lesson:

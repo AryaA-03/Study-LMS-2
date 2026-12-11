@@ -120,6 +120,11 @@ def calculate_effective_minutes(raw_seconds: int, playback_speed: float) -> floa
     raw_minutes = raw_seconds / 60.0
     return raw_minutes / speed
 
+
+def _lesson_speed(lesson: Dict[str, Any], playback_speed: float) -> float:
+    return 1.0 if lesson.get("transcript_type") == "document" else max(0.5, playback_speed)
+
+
 def is_rest_day(target_date: date, rest_days: List[str]) -> bool:
     """Checks if target_date falls on a configured rest day."""
     weekday_name = target_date.strftime("%A")
@@ -207,7 +212,7 @@ def generate_schedule(
         if l["id"] not in completed_lesson_ids and l["id"] not in skipped_lesson_ids
     ]
     total_remaining_eff_min = sum(
-        calculate_effective_minutes(l.get("raw_duration_sec", 0), playback_speed)
+        calculate_effective_minutes(l.get("raw_duration_sec", 0), _lesson_speed(l, playback_speed))
         for l in remaining_lessons
     )
 
@@ -265,7 +270,7 @@ def generate_schedule(
         is_comp = lid in completed_lesson_ids
         is_skip = lid in skipped_lesson_ids
 
-        total_effective = calculate_effective_minutes(raw_duration, playback_speed)
+        lesson_speed = _lesson_speed(lesson, playback_speed)
 
         # Multi-day splitting loop
         remaining_raw_sec = raw_duration
@@ -276,7 +281,7 @@ def generate_schedule(
             # In paced mode, cap at effective_cutoff to prevent spillover into rest days or revision buffer
             if schedule_strategy == "paced" and curr_date >= effective_cutoff:
                 sec_allocated = remaining_raw_sec
-                eff_min = calculate_effective_minutes(sec_allocated, playback_speed)
+                eff_min = calculate_effective_minutes(sec_allocated, lesson_speed)
                 split_segments.append((
                     curr_date,
                     current_split_start,
@@ -292,11 +297,11 @@ def generate_schedule(
                 curr_day_remaining_min = allocated_daily_budget
 
             # Available raw seconds today based on remaining effective minutes
-            max_raw_sec_today = int(curr_day_remaining_min * 60.0 * playback_speed)
+            max_raw_sec_today = int(curr_day_remaining_min * 60.0 * lesson_speed)
             if max_raw_sec_today >= remaining_raw_sec:
                 # Whole remaining lesson fits in today
                 sec_allocated = remaining_raw_sec
-                eff_min = calculate_effective_minutes(sec_allocated, playback_speed)
+                eff_min = calculate_effective_minutes(sec_allocated, lesson_speed)
                 split_segments.append((
                     curr_date,
                     current_split_start,
@@ -309,7 +314,7 @@ def generate_schedule(
                 # Lesson must split across consecutive study days
                 sec_allocated = max_raw_sec_today
                 if sec_allocated > 0:
-                    eff_min = calculate_effective_minutes(sec_allocated, playback_speed)
+                    eff_min = calculate_effective_minutes(sec_allocated, lesson_speed)
                     split_segments.append((
                         curr_date,
                         current_split_start,
@@ -449,8 +454,9 @@ def compress_schedule(
     core_lessons = [l for l in active_lessons if l.get("priority", "core") == "core"]
     deep_dive_lessons = [l for l in active_lessons if l.get("priority", "core") == "deep-dive"]
 
-    core_raw_sec = sum(l.get("raw_duration_sec", 0) for l in core_lessons)
-    core_effective_min = calculate_effective_minutes(core_raw_sec, playback_speed)
+    core_reading_sec = sum(l.get("raw_duration_sec", 0) for l in core_lessons if l.get("transcript_type") == "document")
+    core_playback_sec = sum(l.get("raw_duration_sec", 0) for l in core_lessons) - core_reading_sec
+    core_effective_min = calculate_effective_minutes(core_playback_sec, playback_speed) + core_reading_sec / 60.0
 
     dropped_count = 0
     candidate_lessons = list(core_lessons)
@@ -460,7 +466,7 @@ def compress_schedule(
     dropped_deep_dive = []
 
     for dd in deep_dive_lessons:
-        dd_eff = calculate_effective_minutes(dd.get("raw_duration_sec", 0), playback_speed)
+        dd_eff = calculate_effective_minutes(dd.get("raw_duration_sec", 0), _lesson_speed(dd, playback_speed))
         if dd_eff <= remaining_budget_for_deep_dive:
             included_deep_dive.append(dd)
             remaining_budget_for_deep_dive -= dd_eff
@@ -624,11 +630,17 @@ def repack_schedule(
 
     # 3. Calculate remaining and completed effective minutes
     total_remaining_eff_min = sum(
-        calculate_effective_minutes(c.get("raw_duration_sec") or (c.get("end_sec", 0) - c.get("start_sec", 0)), playback_speed)
+        calculate_effective_minutes(
+            c.get("raw_duration_sec") or (c.get("end_sec", 0) - c.get("start_sec", 0)),
+            _lesson_speed(c, playback_speed),
+        )
         for c in incomplete_clips
     )
     total_completed_eff_min = sum(
-        calculate_effective_minutes(c.get("raw_duration_sec") or (c.get("end_sec", 0) - c.get("start_sec", 0)), playback_speed)
+        calculate_effective_minutes(
+            c.get("raw_duration_sec") or (c.get("end_sec", 0) - c.get("start_sec", 0)),
+            _lesson_speed(c, playback_speed),
+        )
         for c in completed_clips
     )
 
@@ -674,7 +686,7 @@ def repack_schedule(
 
             for clip_idx, clip in enumerate(incomplete_clips):
                 raw_sec = clip.get("raw_duration_sec") or (clip.get("end_sec", 0) - clip.get("start_sec", 0))
-                eff_min = calculate_effective_minutes(raw_sec, playback_speed)
+                eff_min = calculate_effective_minutes(raw_sec, _lesson_speed(clip, playback_speed))
 
                 # Advance to next day if adding this clip exceeds day's share (unless on last study day)
                 is_last_day = (day_idx >= len(study_dates) - 1)
@@ -718,7 +730,7 @@ def repack_schedule(
 
         for clip in incomplete_clips:
             raw_sec = clip.get("raw_duration_sec") or (clip.get("end_sec", 0) - clip.get("start_sec", 0))
-            eff_min = calculate_effective_minutes(raw_sec, playback_speed)
+            eff_min = calculate_effective_minutes(raw_sec, _lesson_speed(clip, playback_speed))
 
             # Check if this clip fits into current day
             if day_accum_min > 0 and (day_accum_min + eff_min) > max_daily_budget:

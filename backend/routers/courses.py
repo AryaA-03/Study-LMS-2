@@ -37,6 +37,7 @@ from backend.services.youtube import (
     extract_metadata,
 )
 from backend.services.concept_partitioner import partition_video
+from backend.services.pdf_ingest import stored_pdf_path
 from backend.services.transcription import CaptionRateLimited
 from backend.scheduler.engine import calculate_effective_minutes, get_study_dates, is_rest_day, default_clock, generate_schedule
 from backend.services.syllabus_matcher import match_syllabus_to_course
@@ -1024,6 +1025,7 @@ def get_course_notes_overview(course_id: str, db: sqlite3.Connection = Depends(g
         """
         SELECT l.id, l.title, l.chapter_title,
                CASE WHEN n.generation_mode = 'llm' AND TRIM(n.content_markdown) != ''
+                         AND (n.is_generated = 0 OR n.study_source_revision = l.study_source_revision)
                     THEN n.content_markdown END AS study_notes_markdown
         FROM lessons l
         LEFT JOIN notes n ON n.id = (
@@ -1307,15 +1309,31 @@ def delete_course(course_id: str, db: sqlite3.Connection = Depends(get_db)):
 
 @router.delete("/{course_id}/sources/{source_id}", dependencies=[Depends(require_course_owner)])
 def delete_course_source(course_id: str, source_id: str, db: sqlite3.Connection = Depends(get_db)):
-    """Delete a single source from a course, cascading its lessons and chunks."""
+    """Remove the source and its evidence while preserving completed study work."""
     row = db.execute(
-        "SELECT id FROM sources WHERE id = ? AND course_id = ?;",
+        "SELECT source_type, file_path FROM sources WHERE id = ? AND course_id = ?;",
         (source_id, course_id),
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Source not found in this course")
+    pdf_path = stored_pdf_path(course_id, row["file_path"]) if row["source_type"] == "pdf" and row["file_path"] else None
+    db.execute(
+        """DELETE FROM schedule_allocations WHERE course_id = ? AND is_completed = 0
+           AND lesson_id IN (SELECT id FROM lessons WHERE course_id = ? AND source_id = ?)""",
+        (course_id, course_id, source_id),
+    )
+    db.execute(
+        """UPDATE lessons SET is_excluded = 1, source_removed = 1, study_source_revision = study_source_revision + 1
+           WHERE course_id = ? AND source_id = ?""",
+        (course_id, source_id),
+    )
     db.execute("DELETE FROM sources WHERE id = ? AND course_id = ?;", (source_id, course_id))
     db.commit()
+    if pdf_path and pdf_path.name.startswith(f"{source_id}_"):
+        try:
+            pdf_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove the stored PDF for source %s", source_id)
     return {"success": True, "deleted_source_id": source_id}
 
 

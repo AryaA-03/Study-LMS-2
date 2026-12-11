@@ -33,6 +33,7 @@ export type StudioTab = 'notes' | 'quiz' | 'flashcards' | 'ask' | 'pyqs';
 
 interface RightStudioPanelProps {
   courseId: string;
+  sourcesRevision: number;
   activeLesson: Lesson | null;
   lessons: Lesson[];
   activeTab: StudioTab;
@@ -51,6 +52,7 @@ interface RightStudioPanelProps {
 
 export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   courseId,
+  sourcesRevision,
   activeLesson,
   lessons,
   activeTab,
@@ -69,6 +71,13 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   // My Notes state
   const [myNotesDraft, setMyNotesDraft] = useState(personalNotes);
   const [savingNotes, setSavingNotes] = useState(false);
+  const sourceRevisionRef = useRef(sourcesRevision);
+  const quizLessonRef = useRef(activeLesson?.id);
+
+  useEffect(() => {
+    sourceRevisionRef.current = sourcesRevision;
+    quizLessonRef.current = activeLesson?.id;
+  }, [sourcesRevision, activeLesson?.id]);
 
   // Ask AI state
   const [qaScope, setQaScope] = useState<'lesson' | 'course'>('lesson');
@@ -111,12 +120,15 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
   useEffect(() => {
     if (!courseId) return;
     const ctrl = new AbortController();
+    setQaHistory([]);
     api
       .getQAHistory(courseId, ctrl.signal)
-      .then((rows) => setQaHistory(Array.isArray(rows) ? rows : []))
+      .then((rows) => {
+        if (!ctrl.signal.aborted) setQaHistory(Array.isArray(rows) ? rows : []);
+      })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [courseId]);
+  }, [courseId, sourcesRevision]);
 
   // Trigger external Highlight-to-Explain prompt
   useEffect(() => {
@@ -149,7 +161,7 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
       refreshCards();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, courseId, dueOnly]);
+  }, [activeTab, courseId, dueOnly, sourcesRevision]);
 
   // Load PYQs when tab active
   const refreshPyqs = async () => {
@@ -187,33 +199,37 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
   // Reset quiz when lesson changes
   useEffect(() => {
+    autoGenQuizRef.current = null;
     setQuiz(null);
     setQuizAnswers({});
+    setShortAnswers({});
     setQuizResult(null);
-  }, [activeLesson?.id]);
+  }, [activeLesson?.id, sourcesRevision]);
 
   // Auto-load or auto-generate Quiz when user opens the Quiz tab (no manual click needed!)
   useEffect(() => {
     if (activeTab !== 'quiz' || !courseId || !activeLesson?.id || quiz || quizLoading) return;
-    const key = `${courseId}:${activeLesson.id}`;
+    const key = `${courseId}:${activeLesson.id}:${sourcesRevision}`;
     if (autoGenQuizRef.current === key) return;
     autoGenQuizRef.current = key;
     setQuizLoading(true);
     api
       .listQuizzes(courseId, 'lesson', activeLesson.id)
       .then((existing) => {
-        if (existing && existing.length > 0 && existing[0].questions?.length > 0) {
-          setQuiz(existing[0]);
+        if (autoGenQuizRef.current !== key) return null;
+        const available = existing?.find((item) => !item.needs_refresh && item.questions?.length > 0);
+        if (available) {
+          setQuiz(available);
           return null;
         }
         return api.generateQuiz(courseId, { quiz_type: 'lesson', lesson_id: activeLesson.id, question_count: 5 });
       })
       .then((created) => {
-        if (created) setQuiz(created);
+        if (created && autoGenQuizRef.current === key) setQuiz(created);
       })
       .catch(() => {})
       .finally(() => setQuizLoading(false));
-  }, [activeTab, courseId, activeLesson?.id, quiz, quizLoading]);
+  }, [activeTab, courseId, activeLesson?.id, sourcesRevision, quiz, quizLoading]);
 
   // Auto-generate FSRS Flashcards when user opens Flashcards tab and deck is empty!
   useEffect(() => {
@@ -247,10 +263,11 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
     const q = (customPrompt ?? qaInput).trim();
     if (!q || !courseId) return;
     setAskingAi(true);
+    const revision = sourceRevisionRef.current;
     if (!customPrompt) setQaInput('');
     try {
       const res = await api.askQuestion(courseId, q, scope, activeLesson?.id);
-      setQaHistory((prev) => [res, ...prev]);
+      if (sourceRevisionRef.current === revision) setQaHistory((prev) => [res, ...prev]);
     } catch (e: any) {
       onToast(`Ask AI error: ${e.message}`);
     } finally {
@@ -263,13 +280,15 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
     setQuizLoading(true);
     setQuizResult(null);
     setQuizAnswers({});
+    setShortAnswers({});
+    const revision = sourceRevisionRef.current;
     try {
       const q = await api.generateQuiz(courseId, {
         quiz_type: 'lesson',
         lesson_id: activeLesson.id,
         question_count: 5,
       });
-      setQuiz(q);
+      if (sourceRevisionRef.current === revision) setQuiz(q);
     } catch (e: any) {
       onToast(`Quiz error: ${e.message}`);
     } finally {
@@ -279,9 +298,12 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
 
   const handleSubmitQuiz = async () => {
     if (!courseId || !quiz) return;
+    const revision = sourceRevisionRef.current;
+    const lessonId = quizLessonRef.current;
     setQuizLoading(true);
     try {
       const res = await api.submitQuiz(courseId, quiz.id, quizAnswers, shortAnswers);
+      if (sourceRevisionRef.current !== revision || quizLessonRef.current !== lessonId) return;
       setQuizResult(res);
       if (res.schedule_updated) onScheduleChanged();
       if ((res.flashcards_created || 0) > 0) {
@@ -573,7 +595,12 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                     {isGraded && (
                       <div className="rounded-lg bg-[var(--bg-elevated)] p-2 text-xs text-[var(--fg-secondary)] space-y-1">
                         <p>{q.explanation || (isCorrectAnswer ? 'Correct!' : 'Review this concept in the lecture clip below.')}</p>
-                        {!isCorrectAnswer && ts !== undefined && ts !== null && (
+                        {q.source_href && (
+                          <a className="inline-block text-sm underline" href={q.source_href} target="_blank" rel="noreferrer">
+                            Read source excerpt
+                          </a>
+                        )}
+                        {!q.source_href && !isCorrectAnswer && ts !== undefined && ts !== null && (
                           <button
                             type="button"
                             onClick={() => onSeekTimestamp(ts)}
@@ -693,6 +720,12 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                     {flipped ? 'Answer' : 'Question — Tap to Flip'}
                   </span>
                   <div className="flex items-center gap-1">
+                    {currentCard.source_href && (
+                      <a href={currentCard.source_href} target="_blank" rel="noreferrer" className="ts-pill"
+                        onClick={(event) => event.stopPropagation()}>
+                        Reading source
+                      </a>
+                    )}
                     {currentCard.source_timestamp_sec !== undefined && currentCard.source_timestamp_sec !== null && (
                       <button
                         type="button"
@@ -846,8 +879,14 @@ export const RightStudioPanel: React.FC<RightStudioPanelProps> = ({
                     markdown={item.answer_markdown || item.answer || ''}
                     className="studio-answer"
                   />
-                  {item.citations && item.citations.filter((c) => c.start_sec !== undefined && c.start_sec !== null).length > 0 && (
+                  {item.citations?.some((c) => c.source_href || c.start_sec != null) && (
                     <div className="flex flex-wrap gap-1 pt-1">
+                      {item.citations.filter((c) => c.source_href).map((c, ci) => (
+                        <a key={`reading-${ci}`} href={c.source_href!} target="_blank" rel="noreferrer"
+                          className="rounded-lg border border-[var(--border-strong)] px-2 py-1 text-sm underline">
+                          {c.source_title || 'Read source excerpt'}
+                        </a>
+                      ))}
                       {item.citations.filter((c) => c.start_sec != null && (c.lesson_id || qaScope === 'lesson')).map((c, ci) => (
                         <CitationChip
                           key={ci}

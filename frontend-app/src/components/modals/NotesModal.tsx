@@ -47,6 +47,10 @@ export function NotesModal({ courseId, activeLesson, lessons, onClose, onOpenCra
         <button type="button" className={buttonStyle} aria-pressed={view === 'topic'} onClick={() => setView('topic')}>Topic notes</button>
         <button type="button" className={buttonStyle} aria-pressed={view === 'full'} onClick={() => setView('full')}>Full Notes</button>
         <button type="button" className={buttonStyle} onClick={onOpenCram}>Exam Cram Sheet</button>
+        {view === 'full' && !!overview?.length && (
+          <a className={buttonStyle} href={`/api/courses/${encodeURIComponent(courseId)}/notes/archive`}
+            download="full-course-notes.zip">Download Full Notes (.zip)</a>
+        )}
       </nav>
       {error && <p role="alert">Course notes could not be loaded.</p>}
       {!overview && !error && <p role="status">Loading course notes…</p>}

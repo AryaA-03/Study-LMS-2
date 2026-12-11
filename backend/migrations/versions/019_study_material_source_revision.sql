@@ -1,0 +1,2 @@
+ALTER TABLE quizzes ADD COLUMN study_source_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE lessons ADD COLUMN source_removed INTEGER NOT NULL DEFAULT 0;

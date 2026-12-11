@@ -15,6 +15,9 @@ from typing import List, Dict, Any, Optional, Tuple
 import fsrs
 from backend.config import LOCAL_TZ
 from backend.scheduler.engine import default_clock
+from backend.services.study_evidence import (
+    READING_SOURCE_TYPES, active_chunk_ids, source_excerpt_path, supporting_chunks, without_reading_location,
+)
 
 
 def calculate_target_retention(exam_date_str: Optional[str], today: Optional[datetime.date] = None) -> float:
@@ -108,6 +111,8 @@ def create_flashcard(
     lesson_id: Optional[str] = None,
     chunk_id: Optional[str] = None,
     source_quote: Optional[str] = None,
+    *,
+    commit: bool = True,
 ) -> Dict[str, Any]:
     """Creates a new FSRS flashcard and stores it in SQLite."""
     card_id = f"fc_{uuid.uuid4().hex[:12]}"
@@ -145,7 +150,8 @@ def create_flashcard(
             now_utc.isoformat(),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
     scheduler = get_fsrs_scheduler()
     intervals = preview_intervals(fsrs_card, scheduler, now_utc)
@@ -277,6 +283,30 @@ def review_flashcard(
     return card_data, interval_str
 
 
+def attach_flashcard_sources(conn, course_id: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    scoped_ids: dict[str | None, set[str]] = {}
+    for card in cards:
+        if chunk_id := card.get("chunk_id"):
+            scoped_ids.setdefault(card.get("lesson_id"), set()).add(chunk_id)
+    active_by_lesson = {lesson: active_chunk_ids(conn, course_id, ids, lesson) for lesson, ids in scoped_ids.items()}
+    active = set().union(*active_by_lesson.values())
+    metadata = {row[0]: (row[1], row[2]) for row in conn.execute(
+        "SELECT id, start_sec, source_type FROM chunks WHERE course_id = ? AND id IN (SELECT value FROM json_each(?))",
+        (course_id, json.dumps(sorted(active))),
+    )} if active else {}
+    for card in cards:
+        chunk_id = card.get("chunk_id")
+        if chunk_id not in active_by_lesson.get(card.get("lesson_id"), set()) or chunk_id not in metadata:
+            card["source_quote"] = None
+            continue
+        seconds, kind = metadata[chunk_id]
+        if kind in READING_SOURCE_TYPES:
+            card["source_href"] = source_excerpt_path(course_id, chunk_id)
+        else:
+            card["source_timestamp_sec"] = seconds
+    return cards
+
+
 def get_due_flashcards(
     conn,
     course_id: str,
@@ -290,8 +320,7 @@ def get_due_flashcards(
 
     cur = conn.cursor()
     query = """
-        SELECT f.*, c.start_sec AS source_timestamp_sec FROM flashcards f
-        LEFT JOIN chunks c ON c.id = f.chunk_id AND c.course_id = f.course_id AND c.lesson_id = f.lesson_id
+        SELECT f.* FROM flashcards f
         WHERE f.course_id = ? AND (f.due_date <= ? OR f.reps = 0)
     """
     params: List[Any] = [course_id, as_of.isoformat()]
@@ -327,10 +356,9 @@ def get_due_flashcards(
             "difficulty": row_dict.get("difficulty", 0.0),
             "reps": row_dict.get("reps", 0),
             "source_quote": row_dict.get("source_quote"),
-            "source_timestamp_sec": row_dict.get("source_timestamp_sec"),
             "intervals": intervals,
         })
-    return results
+    return attach_flashcard_sources(conn, course_id, results)
 
 
 def get_flashcard_counts(conn, course_id: str) -> Dict[str, int]:
@@ -374,6 +402,8 @@ def generate_concept_flashcards(
     tags each with [MM:SS] timestamp and clip reference, and inserts them into the
     FSRS spaced-repetition queue.
     """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     cur = conn.cursor()
     cur.execute(
         "SELECT * FROM flashcards WHERE course_id = ? AND lesson_id = ? ORDER BY created_at ASC;",
@@ -381,6 +411,28 @@ def generate_concept_flashcards(
     )
     col_names = [d[0] for d in cur.description]
     existing = [dict(zip(col_names, row)) for row in cur.fetchall()]
+    readings = supporting_chunks(conn, course_id, lesson_id)
+    indexed_readings = {chunk["id"] for chunk in readings}
+    active_readings = active_chunk_ids(conn, course_id, indexed_readings, lesson_id)
+    represented = {row[0] for row in conn.execute(
+        """SELECT DISTINCT c.source_id FROM flashcards f JOIN chunks c ON c.id = f.chunk_id AND c.course_id = f.course_id
+           WHERE f.course_id = ? AND f.lesson_id = ?""", (course_id, lesson_id),
+    )}
+    lesson = conn.execute("SELECT title FROM lessons WHERE id = ? AND course_id = ?", (lesson_id, course_id)).fetchone()
+    lesson_title = lesson[0] if lesson else "Concept"
+    new_reading_cards = []
+    for chunk in readings:
+        if chunk["id"] not in active_readings or chunk["source_id"] in represented:
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+|\n", without_reading_location(chunk["content"]))
+        fact = next((line.strip() for line in sentences
+                     if 25 <= len(line.strip()) <= 240 and line.rstrip().endswith((".", "!"))), None)
+        if not fact:
+            continue
+        represented.add(chunk["source_id"])
+        new_reading_cards.append({"chunk_id": chunk["id"], "front": f"What does {chunk['evidence_title']} explain about {lesson_title}?",
+                                  "back": fact, "source_quote": fact})
+
     if len(existing) >= 4:
         scheduler = get_fsrs_scheduler()
         now_utc = datetime.datetime.now(timezone.utc)
@@ -388,24 +440,31 @@ def generate_concept_flashcards(
             fsrs_card = card_to_fsrs(card)
             card["intervals"] = preview_intervals(fsrs_card, scheduler, now_utc)
             card["state_name"] = fsrs_card.state.name
-        return existing
+        cards = existing
+    else:
+        cards = _generate_transcript_flashcards(conn, course_id, lesson_id, lesson_title, count, existing)
 
-    # Fetch lesson title and chunks
-    cur.execute("SELECT title FROM lessons WHERE id = ?;", (lesson_id,))
-    l_row = cur.fetchone()
-    lesson_title = l_row[0] if l_row else "Concept"
+    for item in new_reading_cards:
+        cards.append(create_flashcard(conn=conn, course_id=course_id, lesson_id=lesson_id, commit=False, **item))
+    conn.commit()
+    return attach_flashcard_sources(conn, course_id, cards)
 
+
+def _generate_transcript_flashcards(conn, course_id: str, lesson_id: str, lesson_title: str, count: int,
+                                    existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cur = conn.cursor()
     cur.execute(
         """
-        SELECT id, chunk_index, start_sec, end_sec, content
+        SELECT id, chunk_index, start_sec, end_sec, content, source_type
         FROM chunks
-        WHERE lesson_id = ?
+        WHERE lesson_id = ? AND course_id = ?
         ORDER BY start_sec ASC;
         """,
-        (lesson_id,)
+        (lesson_id, course_id)
     )
     chunks = [
-        {"id": r[0], "chunk_index": r[1], "start_sec": r[2] or 0, "end_sec": r[3] or 0, "content": r[4] or ""}
+        {"id": r[0], "chunk_index": r[1], "start_sec": r[2], "end_sec": r[3],
+         "content": without_reading_location(r[4] or ""), "reading": r[5] in READING_SOURCE_TYPES}
         for r in cur.fetchall()
     ]
 
@@ -413,7 +472,7 @@ def generate_concept_flashcards(
 
     if chunks:
         for c in chunks:
-            s_sec = int(c["start_sec"])
+            s_sec = int(c["start_sec"] or 0)
             h, rem = divmod(s_sec, 3600)
             m, s = divmod(rem, 60)
             t_str = f"[{h:02d}:{m:02d}:{s:02d}]" if h > 0 else f"[{m:02d}:{s:02d}]"
@@ -437,7 +496,7 @@ def generate_concept_flashcards(
                         "front": front,
                         "back": back,
                         "chunk_id": c["id"],
-                        "source_quote": f"{t_str} {sent}",
+                        "source_quote": sent if c["reading"] else f"{t_str} {sent}",
                     })
                     if len(cards_to_create) >= count:
                         break
@@ -446,18 +505,19 @@ def generate_concept_flashcards(
 
     # If fewer than 4 cards found from definitions, synthesize from remaining chunk sentences
     if len(cards_to_create) < 4 and chunks:
-        for idx, c in enumerate(chunks):
-            s_sec = int(c["start_sec"])
+        for c in chunks:
+            s_sec = int(c["start_sec"] or 0)
             h, rem = divmod(s_sec, 3600)
             m, s = divmod(rem, 60)
             t_str = f"[{h:02d}:{m:02d}:{s:02d}]" if h > 0 else f"[{m:02d}:{s:02d}]"
             sent = c["content"].split(".")[0].strip()
             if sent and len(sent) > 15:
                 cards_to_create.append({
-                    "front": f"Explain the core principle discussed at {t_str} in '{lesson_title}':",
+                    "front": (f"Explain the core principle in '{lesson_title}':" if c["reading"] else
+                              f"Explain the core principle discussed at {t_str} in '{lesson_title}':"),
                     "back": sent,
                     "chunk_id": c["id"],
-                    "source_quote": f"{t_str} {sent}",
+                    "source_quote": sent if c["reading"] else f"{t_str} {sent}",
                 })
             if len(cards_to_create) >= count:
                 break
@@ -479,6 +539,7 @@ def generate_concept_flashcards(
             front=item["front"],
             back=item["back"],
             source_quote=item["source_quote"],
+            commit=False,
         )
         cards.append(card)
 

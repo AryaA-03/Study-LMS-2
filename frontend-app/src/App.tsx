@@ -102,6 +102,12 @@ export const App: React.FC = () => {
   const [activeLesson, setActiveLesson] = useState<Lesson | null>(null);
   const [activeAlloc, setActiveAlloc] = useState<AllocationItem | null>(null);
   const [notes, setNotes] = useState<LessonNotes | null>(null);
+  const [studySourcesRevision, setStudySourcesRevision] = useState(0);
+  const studySourcesRevisionRef = useRef(studySourcesRevision);
+  const refreshStudySources = () => {
+    studySourcesRevisionRef.current += 1;
+    setStudySourcesRevision(studySourcesRevisionRef.current);
+  };
   const [frames, setFrames] = useState<LessonScreenshot[]>([]);
   useEffect(() => {
     setFrames([]);
@@ -237,9 +243,10 @@ export const App: React.FC = () => {
       }
 
       const allocations = sched?.days.flatMap((day) => day.allocations) ?? [];
-      const current = lesList.find((item) => item.id === activeLessonIdRef.current);
+      const current = lesList.find((item) => item.id === activeLessonIdRef.current && !item.is_excluded);
       const firstPending = allocations.find((item) => !item.is_completed);
-      const selected = current ?? lesList.find((item) => item.id === firstPending?.lesson_id) ?? lesList[0];
+      const selected = current ?? lesList.find((item) => item.id === firstPending?.lesson_id && !item.is_excluded)
+        ?? lesList.find((item) => !item.is_excluded);
       setActiveLesson(selected ?? null);
       setActiveAlloc((previous) =>
         allocations.find((item) => item.id === previous?.id && item.lesson_id === selected?.id)
@@ -329,7 +336,7 @@ export const App: React.FC = () => {
         if (!ctrl.signal.aborted) setNotesLoading(false);
       });
     return () => ctrl.abort();
-  }, [activeLesson?.id, applyLessonTitle]);
+  }, [activeLesson?.id, applyLessonTitle, studySourcesRevision]);
 
   // Smooth Drag Resizers (Left width, Right width, Center Video/Notes height) with iframe drag shield
   const startDragLeft = (e: React.MouseEvent) => {
@@ -505,18 +512,20 @@ export const App: React.FC = () => {
   const handleRegenerateNotes = async () => {
     const lessonId = activeLesson?.id;
     if (!lessonId) return;
+    const revision = studySourcesRevisionRef.current;
+    const isCurrent = () => activeLessonIdRef.current === lessonId && studySourcesRevisionRef.current === revision;
     setNotesLoading(true);
     setNotesError(null);
     try {
       const updated = await api.regenerateLessonNotes(lessonId);
-      if (activeLessonIdRef.current !== lessonId) return;
+      if (!isCurrent()) return;
       setNotes(updated);
       applyLessonTitle(lessonId, updated.lesson_title);
       showToast(updated.generation_mode === 'llm' ? 'Study notes updated' : 'Showing the transcript outline');
     } catch (e: any) {
-      if (activeLessonIdRef.current === lessonId) setNotesError(e.message);
+      if (isCurrent()) setNotesError(e.message);
     } finally {
-      if (activeLessonIdRef.current === lessonId) setNotesLoading(false);
+      if (isCurrent()) setNotesLoading(false);
     }
   };
 
@@ -921,7 +930,8 @@ export const App: React.FC = () => {
             onDeleteSource={async (sid) => {
               await api.deleteSource(activeCourse.id, sid);
               showToast('Source removed');
-              loadCourseData(activeCourse.id);
+              refreshStudySources();
+              await loadCourseData(activeCourse.id);
             }}
             onOpenSettings={() => setModal('settings')}
           />}
@@ -1191,6 +1201,16 @@ export const App: React.FC = () => {
                               >
                                 <Download className="h-3.5 w-3.5" /> Download Notes (.md)
                               </button>
+                              {notes?.content_markdown && !notesLoading && (
+                                <a
+                                  href={`/api/lessons/${encodeURIComponent(activeLesson.id)}/notes/archive`}
+                                  download="study-notes.zip"
+                                  onClick={() => setLessonMenuOpen(false)}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                                >
+                                  <Download className="h-3.5 w-3.5" /> Download Offline Notes (.zip)
+                                </a>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => { setLessonMenuOpen(false); window.print(); }}
@@ -1314,6 +1334,7 @@ export const App: React.FC = () => {
             <RightStudioPanel
               key={activeCourse.id}
               courseId={activeCourse.id}
+              sourcesRevision={studySourcesRevision}
               activeLesson={activeLesson}
               lessons={lessons}
               activeTab={studioTab}
@@ -1358,7 +1379,11 @@ export const App: React.FC = () => {
         <AddSourceModal
           courseId={activeCourse.id}
           onClose={() => setModal(null)}
-          onAdded={() => { loadCourseData(activeCourse.id); setJobsRevision((value) => value + 1); }}
+          onAdded={() => {
+            loadCourseData(activeCourse.id);
+            setJobsRevision((value) => value + 1);
+            refreshStudySources();
+          }}
           onToast={showToast}
         />
       )}
@@ -1428,8 +1453,12 @@ export const App: React.FC = () => {
         <EditLessonModal
           courseId={activeCourse.id}
           lesson={activeLesson}
+          sources={sources}
           onClose={() => setModal(null)}
-          onSaved={() => loadCourseData(activeCourse.id)}
+          onSaved={() => {
+            loadCourseData(activeCourse.id);
+            refreshStudySources();
+          }}
           onToast={showToast}
         />
       )}

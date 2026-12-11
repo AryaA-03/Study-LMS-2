@@ -4,6 +4,21 @@ import json
 import re
 from typing import Any, Dict, Iterable, Iterator, List
 
+_FENCE_LINE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$")
+
+
+def fenced_code_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Return the boundaries of complete fenced Markdown examples."""
+    opening = None
+    for match in _FENCE_LINE.finditer(text):
+        marker, info = match.groups()
+        if opening is None:
+            if marker[0] != "`" or "`" not in info:
+                opening = match
+        elif marker[0] == opening[1][0] and len(marker) >= len(opening[1]) and not info.strip():
+            yield opening.start(), match.end()
+            opening = None
+
 
 def format_timestamp(seconds: int | float | None) -> str:
     """Format seconds into [MM:SS] or [HH:MM:SS] consistently across all services."""

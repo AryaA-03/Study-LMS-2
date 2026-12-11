@@ -57,6 +57,12 @@ export const CramSheetModal: React.FC<{
       scopeType === 'module' ? lesson.chapter_title === selectedChapter : true,
   );
   const uniqueScopeVideos = new Set(scopeLessons.map((lesson) => lesson.video_id).filter(Boolean));
+  const seekInLesson = (sec: number, lessonId: string) => {
+    const lesson = scopeLessons.find((item) => item.id === lessonId && item.video_id);
+    if (!lesson || sec < (lesson.start_sec ?? 0) || sec >= (lesson.end_sec ?? Infinity)) return;
+    onSeekTimestamp(sec, lesson.id);
+    onClose();
+  };
   const seek = uniqueScopeVideos.size === 1 ? (sec: number) => {
     const lesson = scopeLessons.find((item) => item.video_id && (item.start_sec ?? 0) <= sec && (item.end_sec ?? Infinity) > sec);
     if (!lesson) return;
@@ -66,7 +72,7 @@ export const CramSheetModal: React.FC<{
 
   const download = () => {
     if (!sheet) return;
-    const url = URL.createObjectURL(new Blob([sheet.content_markdown], { type: 'text/markdown' }));
+    const url = URL.createObjectURL(new Blob([sheet.download_markdown ?? sheet.content_markdown], { type: 'text/markdown' }));
     const link = document.createElement('a');
     link.href = url;
     link.download = 'Exam-Cram-Sheet.md';
@@ -211,6 +217,7 @@ export const CramSheetModal: React.FC<{
             <MarkdownView
               markdown={sheet?.content_markdown || 'No content yet.'}
               onSeekTimestamp={seek}
+              onSeekLessonTimestamp={seekInLesson}
             />
             </>
           )}

@@ -18,13 +18,14 @@ import asyncio
 import concurrent.futures
 import unicodedata
 from datetime import datetime, timezone
-from typing import Iterator, List, Dict, Any, Optional, Tuple
+from typing import Callable, Iterator, List, Dict, Any, Optional, Tuple
 
 import httpx
 
 from backend.config import get_settings
 from backend.infra.text_utils import parse_llm_json
 from backend.services.fsrs_engine import create_flashcard
+from backend.services.study_evidence import READING_SOURCE_TYPES, source_excerpt_path, supporting_chunks, without_reading_location
 from backend.services.llm_cache import (
     compute_sha256,
     get_cached_response,
@@ -344,10 +345,12 @@ def generate_no_key_questions(
         start_sec = int(chunk.get("start_sec") or 0)
         end_sec = int(chunk.get("end_sec") or start_sec)
         content = chunk.get("content", "")
-        sentences = extract_key_sentences(content)
+        study_text = without_reading_location(content) if chunk.get("source_type") in READING_SOURCE_TYPES else content
+        sentences = extract_key_sentences(study_text)
         for s in sentences:
             candidates.append({
                 "chunk_id": chunk_id,
+                "source_id": chunk.get("source_id"),
                 "lesson_id": lesson_id,
                 "start_sec": start_sec,
                 "end_sec": end_sec,
@@ -367,6 +370,7 @@ def generate_no_key_questions(
                 continue
             candidates.append({
                 "chunk_id": chunk["id"],
+                "source_id": chunk.get("source_id"),
                 "lesson_id": chunk.get("lesson_id"),
                 "start_sec": start_sec,
                 "end_sec": int(chunk.get("end_sec") or start_sec),
@@ -377,7 +381,16 @@ def generate_no_key_questions(
     # Pick up to question_count candidates
     rng = random.Random(42)
     candidates = [candidate for candidate in candidates if any(_quiz_word_spans(candidate["sentence"]))]
-    selected = rng.sample(candidates, min(len(candidates), question_count))
+    selected = []
+    if quiz_type == "lesson":
+        by_source: dict[str | None, list[dict[str, Any]]] = {}
+        for candidate in candidates:
+            by_source.setdefault(candidate["source_id"], []).append(candidate)
+        if len(by_source) > 1:
+            selected = [rng.choice(items) for items in list(by_source.values())[:question_count]]
+    if len(selected) < question_count:
+        remaining = [candidate for candidate in candidates if candidate not in selected]
+        selected.extend(rng.sample(remaining, min(len(remaining), question_count - len(selected))))
 
     questions = []
     for idx, item in enumerate(selected):
@@ -498,16 +511,26 @@ async def generate_llm_questions(
 
     evidence_parts = []
     chunk_map = {}
-    for c in chunks[:10]:
+    evidence_chunks = chunks[:10]
+    if quiz_type == "lesson" and len(chunks) > 10:
+        firsts: dict[str | None, dict[str, Any]] = {}
+        for chunk in chunks:
+            firsts.setdefault(chunk.get("source_id"), chunk)
+        if len(firsts) > 1:
+            preferred = list(firsts.values())[:10]
+            evidence_chunks = (preferred + [chunk for chunk in chunks if chunk not in preferred])[:10]
+    source_numbers: dict[str | None, int] = {}
+    for c in evidence_chunks:
         cid = c["id"]
         content = c.get("content", "")
-        evidence_parts.append(f"[Chunk ID: {cid}]\n{content}\n")
+        number = source_numbers.setdefault(c.get("source_id"), len(source_numbers) + 1)
+        evidence_parts.append(f"[Chunk ID: {cid}]\nSource {number}\n{content}\n")
         chunk_map[cid] = content
 
     combined_evidence = "\n---\n".join(evidence_parts)
 
     minimum_verified = 2 if quiz_type == "mock_exam" else min(2, question_count)
-    prompt_hash = compute_sha256(f"quiz-v2:{question_count}:{quiz_type}:{combined_evidence}")
+    prompt_hash = compute_sha256(f"quiz-v3:{question_count}:{quiz_type}:{combined_evidence}")
     if conn is not None:
         cached_str = get_cached_response(conn, prompt_hash)
         if cached_str:
@@ -603,6 +626,7 @@ Requirements:
 4. 'options': array of 4 distinct choices.
 5. 'correct_index': integer index (0, 1, 2, or 3) of the correct choice.
 6. 'explanation': concise explanation referencing the quote.
+7. When the chunks come from several sources, test distinct source-backed concepts across the sources where possible.
 
 Output pure JSON adhering to this schema:
 {{
@@ -1194,6 +1218,10 @@ def create_and_store_quiz(
 ) -> Dict[str, Any]:
     """Generates and persists a new quiz, diagnostic test, or mock exam."""
     cur = conn.cursor()
+    revision_row = cur.execute(
+        "SELECT study_source_revision FROM lessons WHERE id = ? AND course_id = ?", (lesson_id, course_id),
+    ).fetchone() if lesson_id else None
+    source_revision = revision_row[0] if revision_row else 0
 
     # Diagnostic Pre-Tests follow the CourseIt curriculum placement model
     if quiz_type == "diagnostic":
@@ -1233,10 +1261,11 @@ def create_and_store_quiz(
     # Retrieve relevant chunks for lesson quiz or mock exam
     if lesson_id:
         cur.execute(
-            "SELECT * FROM chunks WHERE lesson_id = ? ORDER BY chunk_index ASC;",
-            (lesson_id,)
+            "SELECT * FROM chunks WHERE lesson_id = ? AND course_id = ? ORDER BY chunk_index ASC;",
+            (lesson_id, course_id)
         )
         chunks = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+        chunks.extend(supporting_chunks(conn, course_id, lesson_id))
         if not chunks:
             # Fallback to course chunks
             cur.execute("SELECT * FROM chunks WHERE course_id = ? LIMIT 15;", (course_id,))
@@ -1299,13 +1328,25 @@ def create_and_store_quiz(
     if not questions:
         questions = generate_no_key_questions(chunks, question_count=question_count, quiz_type=quiz_type)
 
+    reading_chunks = {chunk["id"] for chunk in chunks if chunk.get("source_type") in READING_SOURCE_TYPES}
+    for question in questions:
+        if question.get("chunk_id") in reading_chunks:
+            question["source_href"] = source_excerpt_path(course_id, question["chunk_id"])
+            question["timestamp_sec"] = None
+            question["timestamp_str"] = None
+            question["replay_url"] = None
+            explanation = question.get("explanation") or ""
+            question["explanation"] = re.sub(
+                r"^From the lesson at \[(?:\d{2}:)?\d{2}:\d{2}\]:", "From the reading source:", explanation,
+            )
+
     quiz_id = f"qz_{uuid.uuid4().hex[:12]}"
     conn.execute(
         """
         INSERT INTO quizzes (
             id, course_id, lesson_id, quiz_type, title,
-            questions_json, score, passed, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            questions_json, score, passed, created_at, study_source_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """,
         (
             quiz_id,
@@ -1317,6 +1358,7 @@ def create_and_store_quiz(
             None,
             0,
             datetime.now(timezone.utc).isoformat(),
+            source_revision,
         )
     )
     conn.commit()
@@ -1372,6 +1414,7 @@ def _create_missed_flashcard_safe(
         lesson_id=lesson_id,
         chunk_id=safe_chunk_id,
         source_quote=source_quote,
+        commit=False,
     )
     if q_hash and isinstance(card, dict) and card.get("id"):
         try:
@@ -1387,7 +1430,9 @@ def grade_and_apply_mastery(
     quiz_id: str,
     user_answers: Dict[str, int],
     short_answers: Optional[Dict[str, str]] = None,
-    time_taken_seconds: int = 0
+    time_taken_seconds: int = 0,
+    *,
+    validate_sources: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Grades submitted quiz answers and executes the Mastery Loop:
     - score >= 80%: Marks topic 'Tested Out' and triggers schedule reflow.
@@ -1460,6 +1505,11 @@ def grade_and_apply_mastery(
         "short_answers": short_answers,
     }
 
+    if validate_sources is not None:
+        # Check again after grading, with the write lock held through score and mastery updates.
+        conn.execute("BEGIN IMMEDIATE")
+        validate_sources()
+
     now_iso = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
@@ -1480,8 +1530,6 @@ def grade_and_apply_mastery(
             quiz_id,
         )
     )
-    conn.commit()
-
     tested_out_lessons: List[str] = []
     flashcards_created = 0
     mastery_status = "standard"
@@ -1490,7 +1538,6 @@ def grade_and_apply_mastery(
         if score >= 80.0:
             # Mark lesson Tested Out!
             conn.execute("UPDATE lessons SET is_tested_out = 1 WHERE id = ?;", (lesson_id,))
-            conn.commit()
             tested_out_lessons.append(lesson_id)
             mastery_status = "mastered"
             logger.info(f"[Mastery] Lesson {lesson_id} scored {score}% >= 80%. Marked Tested Out.")
@@ -1526,7 +1573,6 @@ def grade_and_apply_mastery(
         for lid in correct_lesson_ids:
             conn.execute("UPDATE lessons SET is_tested_out = 1 WHERE id = ?;", (lid,))
             tested_out_lessons.append(lid)
-        conn.commit()
         logger.info(f"[Diagnostic] Tested out {len(tested_out_lessons)} lessons via diagnostic pre-test.")
 
     elif quiz_type == "mock_exam":
@@ -1550,6 +1596,7 @@ def grade_and_apply_mastery(
             )
             flashcards_created += 1
 
+    conn.commit()
     return {
         "quiz_id": quiz_id,
         "score": score,

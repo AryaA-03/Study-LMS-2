@@ -307,6 +307,7 @@ class CitationItem(BaseModel):
     source_type: str = "youtube_video"
     start_sec: Optional[int] = None
     excerpt: str
+    source_href: Optional[str] = None
 
 class QAResponse(BaseModel):
     generation_mode: str = "unknown"
@@ -334,6 +335,7 @@ class QuizQuestion(BaseModel):
     timestamp_sec: Optional[int] = None
     timestamp_str: Optional[str] = None
     replay_url: Optional[str] = None
+    source_href: Optional[str] = None
 
 class QuizGenerateRequest(BaseModel):
     lesson_id: Optional[str] = None
@@ -348,6 +350,7 @@ class QuizResponse(BaseModel):
     quiz_type: str
     title: str
     questions: List[QuizQuestion]
+    needs_refresh: bool = False
     score: Optional[float] = None
     passed: bool = False
     time_taken_seconds: Optional[int] = None
@@ -401,6 +404,7 @@ class FlashcardResponse(BaseModel):
     reps: int
     source_quote: Optional[str] = None
     source_timestamp_sec: Optional[int] = None
+    source_href: Optional[str] = None
     intervals: Dict[int, str] = Field(default_factory=dict)
 
 class FlashcardReviewRequest(BaseModel):
@@ -453,6 +457,7 @@ class CramSheetResponse(BaseModel):
     id: str
     course_id: str
     content_markdown: str
+    download_markdown: Optional[str] = None
     notes_hash: str
     is_generated_by_llm: bool = False
     cached: bool = False

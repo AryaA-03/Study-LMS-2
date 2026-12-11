@@ -8,6 +8,7 @@ import { Sparkles, BookmarkPlus } from 'lucide-react';
 interface MarkdownViewProps {
   markdown: string;
   onSeekTimestamp?: (sec: number) => void;
+  onSeekLessonTimestamp?: (sec: number, lessonId: string) => void;
   onExplainSelection?: (text: string) => void;
   onSaveSelectionToNotes?: (text: string) => void;
   activeTimeSec?: number;
@@ -77,6 +78,7 @@ function renderLatex(raw: string): string {
 export const MarkdownView: React.FC<MarkdownViewProps> = ({
   markdown,
   onSeekTimestamp,
+  onSeekLessonTimestamp,
   onExplainSelection,
   onSaveSelectionToNotes,
   activeTimeSec,
@@ -168,6 +170,17 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
+    const lessonJump = target.closest<HTMLAnchorElement>('a[href^="#study-jump?"]');
+    if (lessonJump && onSeekLessonTimestamp) {
+      const values = new URLSearchParams(lessonJump.hash.slice('#study-jump?'.length));
+      const lessonId = values.get('lesson');
+      const seconds = values.get('t');
+      if (lessonId && seconds !== null && /^\d+$/.test(seconds)) {
+        e.preventDefault();
+        onSeekLessonTimestamp(Number(seconds), lessonId);
+      }
+      return;
+    }
     const copyBtn = target.closest('[data-copy-code]') as HTMLElement | null;
     if (copyBtn) {
       const pre = copyBtn.parentElement?.querySelector('pre');
