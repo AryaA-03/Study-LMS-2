@@ -43,7 +43,7 @@ def test_ui_concept_repacking_and_timestamp_seeking(react_course):
     cram = dialog(page, "Last-Night Exam Cram Sheet")
     expect(cram.get_by_text("Rapid Recall Sheet", exact=False)).to_be_visible()
     page.evaluate("videoActions.length = 0")
-    cram.get_by_role("button", name="▶ 00:00").first.click()
+    cram.get_by_role("link", name="Watch 00:00").first.click()
     expect(cram).to_be_hidden()
     assert page.evaluate("videoActions.some(action => action.sec === 0)")
     assert not errors

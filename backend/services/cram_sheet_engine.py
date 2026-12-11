@@ -26,7 +26,7 @@ from backend.infra.llm_gateway import get_llm_gateway, has_configured_llm
 from backend.infra.text_utils import batch_text
 from backend.services.user_secrets import get_user_decrypted_secrets
 from backend.services.llm_cache import compute_prompt_hash, get_cached_response, set_cached_response
-from backend.services.study_evidence import source_excerpt_link, supporting_chunks
+from backend.services.study_evidence import YOUTUBE_VIDEO_ID, source_excerpt_link, supporting_chunks
 
 logger = logging.getLogger("learn_lms.cram_sheet")
 
@@ -115,6 +115,9 @@ def compute_course_notes_hash(
     h = hashlib.sha256()
     h.update(f"scope:{source_id or 'all'}|{chapter_title or 'all'}|{video_id or 'all'}|v2".encode("utf-8"))
     h.update(b"|evidence-v13|")
+    videos = {lesson["video_id"] for lesson in lessons if lesson["video_id"]}
+    if len(videos) == 1 and YOUTUBE_VIDEO_ID.fullmatch(next(iter(videos))):
+        h.update(b"|single-video-watch-links|")
     for les in lessons:
         h.update(f"{les['id']}|{les['title']}|{les['chapter_title']}|{les['pyq_hit_count']}|".encode("utf-8"))
         h.update((les.get("content_markdown") or "").encode("utf-8"))
@@ -216,6 +219,7 @@ def _extract_lesson_highlights(db_conn, lesson: Dict[str, Any], readings: list[d
         "transcript_excerpts": transcript_excerpts,
         "reading_titles": reading_titles,
         "is_reading": lesson.get("transcript_type") == "document",
+        "video_id": lesson.get("video_id"),
         "source_title": lesson.get("source_title") or lesson["title"],
     }
 
@@ -242,21 +246,21 @@ def generate_deterministic_cram_sheet(
     all_formulas: List[str] = []
     all_tables: List[Tuple[str, str]] = []
     all_tips: List[str] = []
-    multi_video = len({lesson["video_id"] for lesson in lessons if lesson["video_id"]}) > 1
     in_scope = {lesson["id"] for lesson in lessons}
 
     for les in lessons:
         hl = _extract_lesson_highlights(db_conn, les, _extra_readings(db_conn, course_id, les["id"], in_scope))
+        has_video = YOUTUBE_VIDEO_ID.fullmatch(les["video_id"] or "")
         if hl["is_reading"]:
             hl["pill"] = ""
-        elif multi_video and les["video_id"]:
+        elif has_video:
             hl["pill"] = _watch_link(les["id"], les.get("start_sec") or 0)
         for index, (chunk_id, seconds, text) in enumerate(hl["transcript_chunks"]):
             citation = ""
             reading_title = hl["reading_titles"].get(chunk_id, hl["source_title"] if hl["is_reading"] else None)
             if reading_title:
                 citation = source_excerpt_link(course_id, chunk_id, reading_title, text)
-            elif multi_video and les["video_id"] and seconds is not None:
+            elif has_video and seconds is not None:
                 citation = _watch_link(les["id"], seconds)
             if citation:
                 excerpt = re.sub(r"\s*\[\d{1,3}:\d{2}(?::\d{2})?\]$", "", hl["transcript_excerpts"][index])
@@ -432,8 +436,6 @@ async def generate_cram_sheet_with_llm(
         return None
 
     modules: Dict[str, List[Dict[str, Any]]] = {}
-    videos = list(dict.fromkeys(lesson["video_id"] for lesson in lessons if lesson["video_id"]))
-    multi_video = len(videos) > 1
     in_scope = {lesson["id"] for lesson in lessons}
     for lesson in lessons:
         lesson_highlights = _extract_lesson_highlights(
@@ -451,6 +453,7 @@ async def generate_cram_sheet_with_llm(
         evidence: Dict[str, Tuple[Optional[int], str, str]] = {}
         records: list[str] = []
         for lesson in highlights:
+            has_video = YOUTUBE_VIDEO_ID.fullmatch(lesson["video_id"] or "")
             chunks: List[Tuple[str, Optional[int], str]] = lesson["transcript_chunks"] or [
                 (f"notes:{lesson['lesson_id']}", None, lesson["raw_md"])
             ]
@@ -475,7 +478,7 @@ async def generate_cram_sheet_with_llm(
                     )
                     if reading_title:
                         citation = source_excerpt_link(course_id, chunk_id, reading_title, content)
-                    elif multi_video and start_sec is not None:
+                    elif has_video and start_sec is not None:
                         citation = _watch_link(lesson["lesson_id"], start_sec)
                     evidence[evidence_id] = (start_sec, excerpt, citation)
                     prefix = "" if source_ids_only else f"### {lesson['title']}\n"
