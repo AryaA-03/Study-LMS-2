@@ -3,6 +3,7 @@
 import tempfile
 import sqlite3
 import json
+from contextlib import closing
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -54,6 +55,29 @@ def test_download_sqlite_backup(client_with_db):
     assert res.headers["content-type"] == "application/vnd.sqlite3"
     # First 16 bytes of SQLite database file
     assert res.content[:16] == b"SQLite format 3\x00"
+
+
+def test_restore_rejects_incomplete_backup_and_can_still_restore_valid_copy(client_with_db):
+    client, course_id, db_path = client_with_db
+    backup = client.get("/api/settings/backup")
+    assert backup.status_code == 200
+    with closing(init_connection(db_path)) as conn:
+        conn.execute("UPDATE courses SET title = 'Edited since backup' WHERE id = ?", (course_id,))
+        conn.commit()
+
+    restore_path = "/api/settings/restore"
+    rejected = client.post(restore_path, files={
+        "file": ("study-backup.db", backup.content[:512], "application/vnd.sqlite3"),
+    })
+    assert rejected.status_code == 400
+    assert rejected.json()["detail"] == "Uploaded SQLite backup is damaged or incomplete."
+    assert client.get(f"/api/courses/{course_id}").json()["title"] == "Edited since backup"
+
+    restored = client.post(restore_path, files={
+        "file": ("study-backup.db", backup.content, "application/vnd.sqlite3"),
+    })
+    assert restored.status_code == 200
+    assert client.get(f"/api/courses/{course_id}").json()["title"] == "Theory of Computation"
 
 
 def test_vacuum_database(client_with_db):

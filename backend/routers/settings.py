@@ -457,6 +457,11 @@ async def restore_sqlite_backup(request: Request, file: UploadFile = File(...)):
             tables = {r[0] for r in check_conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
             if "courses" not in tables:
                 raise HTTPException(status_code=400, detail="Uploaded SQLite file is missing required Study LMS tables.")
+        except sqlite3.DatabaseError as exc:
+            code = getattr(exc, "sqlite_errorcode", sqlite3.SQLITE_ERROR) & 0xFF
+            if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise HTTPException(status_code=400, detail="Uploaded SQLite backup is damaged or incomplete.") from exc
+            raise
         finally:
             check_conn.close()
         from backend.migrations.runner import apply_migrations
