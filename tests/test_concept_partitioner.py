@@ -39,6 +39,24 @@ def test_merge_tiny_chapters():
     assert merged[0]["end_time"] == 930
 
 
+@pytest.mark.parametrize(("first_topic", "second_topic", "expected_titles"), [
+    ("Foreign keys", "Foreign keys", ["Foreign Keys", "Foreign Keys · 2"]),
+    ("Finite automata", "Finite automata", ["Finite Automata", "Finite Automata · 2"]),
+    ("Foreign keys", "Foreign keys. Lookup tables. Lookup tables", ["Foreign Keys", "Lookup Tables"]),
+])
+def test_partition_uses_distinct_caption_topics_or_numbers_continuations(first_topic, second_topic, expected_titles):
+    captions = [
+        {"start_sec": 0, "end_sec": 660, "content": f"Clear my terminal. {first_topic}. {first_topic}."},
+        {"start_sec": 660, "end_sec": 1320, "content": f"Clear my terminal. {second_topic}. {second_topic}."},
+    ]
+    video = {"id": "lecture", "title": "Study lecture", "duration": 1320}
+
+    clips = partition_video_deterministic(video, transcript_data=captions)
+
+    assert [clip["title"] for clip in clips] == expected_titles
+    assert [(clip["start_sec"], clip["end_sec"]) for clip in clips] == [(0, 660), (660, 1320)]
+
+
 def test_deterministic_partition_with_chapters_and_long_chapter_split():
     # 2.5 hour video (9,000 sec) with 3 chapters:
     # Ch 1: 10 min (600s) -> stays 1 clip

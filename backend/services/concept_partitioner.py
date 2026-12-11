@@ -243,18 +243,33 @@ _FILLER_WORDS = {
     "होता", "होती", "क्योंकि", "अगर", "यानी", "वाला", "वाली", "अभी", "हमने", "हमारे",
 }
 
+_CAPTION_CHATTER = re.compile(
+    r"\b(?:hit|press|type) (?:the )?(?:enter|return|semicolon)(?: key)?\b"
+    r"|\bclear (?:my|the) (?:terminal|screen)\b"
+    r"|\b(?:welcome back|thank you|any questions|little bit|come back|last week|guard against)\b",
+    re.IGNORECASE,
+)
+
+
+def is_caption_chatter_title(title: str) -> bool:
+    base = re.sub(r"\s*·\s*\d+$", "", title).strip(" .!?")
+    return _CAPTION_CHATTER.fullmatch(base) is not None
+
 
 def extract_deterministic_topic_title(
     slice_chunks: List[Dict[str, Any]],
     fallback_title: str,
     part_index: int,
+    excluded_titles: set[str] | None = None,
 ) -> str:
     """Extract a readable domain-keyword title from transcript chunks when no LLM key is configured."""
     if not slice_chunks:
         return f"{fallback_title} — Part {part_index}"
     text = " ".join((c.get("content") or c.get("text") or "") for c in slice_chunks)
     text = re.sub(r"\[[A-Z][A-Z ]+\]|\b[A-Z]{2,}(?: [A-Z]{2,}){0,3}:", " ", text)
+    text = _CAPTION_CHATTER.sub(".", text)
     spellings: Dict[str, str] = {}
+    capitals: set[str] = set()
     terms: Counter[str] = Counter()
     phrases: Counter[Tuple[str, ...]] = Counter()
     for sentence in re.split(r"[.!?।;]", text):
@@ -267,10 +282,14 @@ def extract_deterministic_topic_title(
         run: List[str] = []
         for word in words:
             term = word.casefold()
-            if len(term) < 3 or term in _FILLER_WORDS:
+            is_technical_spelling = len(word) >= 2 and word.isupper()
+            if (len(term) < 3 and not is_technical_spelling) or term in _FILLER_WORDS:
                 run.clear()
                 continue
             spellings.setdefault(term, word)
+            if is_technical_spelling:
+                capitals.add(term)
+                spellings[term] = word
             terms[term] += 1
             run.append(term)
             for size in (2, 3):
@@ -285,8 +304,13 @@ def extract_deterministic_topic_title(
 
     repeated = [phrase for phrase, frequency in phrases.items() if frequency > 1]
     if repeated:
+        used_titles = excluded_titles or set()
+        # Prefer a distinct repeated phrase when available. Otherwise keep the
+        # supported phrase so the caller can number its continuation.
         best = max(repeated, key=lambda phrase: (
-            phrases[phrase] * (len(phrase) / max(terms[word] for word in phrase)) ** 0.5,
+            " ".join(phrase) not in used_titles,
+            phrases[phrase] * (len(phrase) / max(terms[word] for word in phrase)) ** 0.5
+            * (1.4 if any(word in capitals for word in phrase) else 1),
             sum(terms[word] for word in phrase),
         ))
         return " ".join(display(word) for word in best)
@@ -631,7 +655,9 @@ def partition_video_deterministic(
         if transcript_data and not raw_chapters:
             slice_chunks = [ch for ch in transcript_data if c_start <= int(ch.get("start_sec", 0)) < c_end]
             if slice_chunks:
-                title = extract_deterministic_topic_title(slice_chunks, c.get("chapter_title") or video_title, i + 1)
+                title = extract_deterministic_topic_title(
+                    slice_chunks, c.get("chapter_title") or video_title, i + 1, excluded_titles=set(title_counts),
+                )
         title_counts[title.casefold()] += 1
         if title_counts[title.casefold()] > 1:
             title = f"{title} · {title_counts[title.casefold()]}"
