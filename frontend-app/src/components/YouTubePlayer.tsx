@@ -255,29 +255,45 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
     );
   }
 
+  const watchHref = `https://www.youtube.com/watch?v=${resolvedId}&t=${Math.floor(seekRequest?.sec ?? startSec)}s`;
+
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-xl bg-black shadow-sm">
-      <div ref={containerRef} className={embedError ? 'hidden' : 'h-full w-full'} />
-      {embedError && (
-        <div role="status" className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[var(--bg-card)] p-4 text-center">
-          <p className="font-medium text-[var(--fg-primary)]">YouTube playback did not start here</p>
-          <div className="flex flex-wrap justify-center gap-2">
-            <button type="button" className="rounded-md border border-[var(--border-strong)] px-3 py-2 text-sm font-medium" onClick={() => {
-              const seconds = requestedTimeRef.current;
-              startAttempt(seconds);
-              freshStartRef.current = seconds;
-              setRetryCount((count) => count + 1);
-            }}>Retry in Study Desk</button>
-            <a
-              href={`https://www.youtube.com/watch?v=${resolvedId}&t=${Math.floor(requestedTimeRef.current)}s`}
-              target="_blank"
-              rel="noreferrer"
-              className="study-primary"
-            >Open on YouTube at this time <ExternalLink size={14} aria-hidden="true" /></a>
-          </div>
-          <p className="text-sm text-[var(--fg-secondary)]">On YouTube, stop at the end of this topic and return here to continue.</p>
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {!embedError && (
+        <div className="mb-1 flex shrink-0 justify-end">
+          <a
+            href={watchHref}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex min-h-6 items-center gap-1 rounded px-2 text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--bg-hover)] hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]"
+          >
+            Open on YouTube <ExternalLink size={12} aria-hidden="true" />
+          </a>
         </div>
       )}
+      <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl bg-black shadow-sm">
+        <div ref={containerRef} className={embedError ? 'hidden' : 'h-full w-full'} />
+        {embedError && (
+          <div role="status" className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[var(--bg-card)] p-4 text-center">
+            <p className="font-medium text-[var(--fg-primary)]">YouTube playback did not start here</p>
+            <div className="flex flex-wrap justify-center gap-2">
+              <button type="button" className="rounded-md border border-[var(--border-strong)] px-3 py-2 text-sm font-medium" onClick={() => {
+                const seconds = requestedTimeRef.current;
+                startAttempt(seconds);
+                freshStartRef.current = seconds;
+                setRetryCount((count) => count + 1);
+              }}>Retry in Study Desk</button>
+              <a
+                href={watchHref}
+                target="_blank"
+                rel="noreferrer"
+                className="study-primary"
+              >Open on YouTube at this time <ExternalLink size={14} aria-hidden="true" /></a>
+            </div>
+            <p className="text-sm text-[var(--fg-secondary)]">On YouTube, stop at the end of this topic and return here to continue.</p>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

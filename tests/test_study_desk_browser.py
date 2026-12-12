@@ -579,3 +579,115 @@ def test_goal_import_waits_and_resumes_without_retry_click(react_server, monkeyp
         assert len(page.request.get(f"{react_server}/api/courses/{course}/sources").json()) == 1
         assert len(page.request.get(f"{react_server}/api/courses/{course}/lessons").json()) == 1
         browser.close()
+
+
+@pytest.mark.parametrize(("width", "height", "theme"), [(1280, 800, "light"), (1440, 900, "dark")])
+def test_youtube_link_is_available_before_timeout_and_follows_citations(
+    study_desk_server, isolate_runtime_paths, width, height, theme
+):
+    with closing(init_connection(isolate_runtime_paths["db_path"])) as conn:
+        conn.execute("UPDATE lessons SET start_sec=90, raw_duration_sec=510 WHERE id='desk-0'")
+        conn.execute("UPDATE schedule_allocations SET allocated_start_sec=90 WHERE lesson_id='desk-0'")
+        conn.execute("UPDATE notes SET content_markdown=replace(content_markdown,'00:12','01:32') WHERE lesson_id='desk-0'")
+        conn.execute("UPDATE chunks SET start_sec=92, end_sec=110 WHERE lesson_id='desk-0'")
+        conn.execute("UPDATE lessons SET video_id=NULL WHERE id='desk-1'")
+        conn.commit()
+
+    start_url = "https://www.youtube.com/watch?v=deskvid0000&t=90s"
+    seek_url = "https://www.youtube.com/watch?v=deskvid0000&t=92s"
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context(viewport={"width": width, "height": height})
+        opened = []
+
+        def intercept_watch(route):
+            opened.append(route.request.url)
+            route.fulfill(body="Intercepted public watch link")
+
+        context.route("https://www.youtube.com/watch?*", intercept_watch)
+        page = context.new_page()
+        page.clock.install()
+        page.add_init_script(f"localStorage.setItem('study-lms-theme', '{theme}')")
+        page.add_init_script("""
+            window.videoSeeks = [];
+            window.YT = {Player: class {
+                constructor(el, options) {
+                    setTimeout(() => options.events.onReady({target: this}), 0);
+                }
+                getPlayerState() { return 3; }
+                setPlaybackRate() {}
+                seekTo(seconds) { videoSeeks.push(seconds); }
+                playVideo() {}
+                pauseVideo() {}
+                destroy() {}
+            }};
+        """)
+        page.goto(study_desk_server)
+        page.get_by_role("button", name="Binary Search", exact=True).click()
+        watch = page.get_by_role("link", name="Open on YouTube", exact=True)
+        status = page.get_by_text("YouTube playback did not start here", exact=True)
+        playwright.expect(watch).to_be_visible()
+        playwright.expect(watch).to_have_attribute("href", start_url)
+        assert watch.evaluate("el => el.tabIndex") == 0
+        assert watch.evaluate("el => getComputedStyle(el).fontSize") == "12px"
+        assert watch.evaluate("""el => {
+            const lum = css => css.match(/[0-9.]+/g).slice(0, 3).map(value => {
+                const channel = Number(value) / 255;
+                return channel < .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+            }).reduce((sum, channel, i) => sum + channel * [.2126, .7152, .0722][i], 0);
+            const fg = lum(getComputedStyle(el).color);
+            const bg = lum(getComputedStyle(el.closest('.study-video')).backgroundColor);
+            return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+        }""") >= 4.5
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
+        assert opened == []
+
+        page.locator("main .prose-study").get_by_role("button", name="▶ 01:32", exact=True).first.click()
+        playwright.expect(watch).to_have_attribute("href", seek_url)
+        page.wait_for_function("videoSeeks.includes(92)")
+        playwright.expect(status).to_have_count(0)
+        assert opened == []
+        watch.focus()
+        page.keyboard.press("Shift+Tab")
+        page.keyboard.press("Tab")
+        playwright.expect(watch).to_be_focused()
+        assert watch.evaluate("el => el.matches(':focus-visible')")
+        with context.expect_page() as popup:
+            watch.press("Enter")
+        external = popup.value
+        external.wait_for_url(seek_url)
+        assert opened == [seek_url]
+        external.close()
+
+        page.clock.fast_forward(12500)
+        playwright.expect(status).to_be_visible()
+        playwright.expect(watch).to_have_count(0)
+        playwright.expect(page.get_by_role("link", name="Open on YouTube at this time")).to_have_attribute("href", seek_url)
+
+        page.get_by_role("button", name="Virtual Memory", exact=True).click()
+        playwright.expect(page.get_by_role("heading", name="Virtual Memory", exact=True).first).to_be_visible()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=False)).to_have_count(0)
+        assert opened == [seek_url]
+        browser.close()
+
+
+def test_completed_plan_does_not_suggest_a_completed_lesson_after_mastery(study_desk_server, isolate_runtime_paths):
+    with closing(init_connection(isolate_runtime_paths["db_path"])) as conn:
+        conn.execute("UPDATE lessons SET is_tested_out=1 WHERE id='desk-0'")
+        conn.execute("DELETE FROM schedule_allocations WHERE lesson_id='desk-0'")
+        conn.execute("UPDATE schedule_allocations SET is_completed=1 WHERE lesson_id='desk-1'")
+        conn.commit()
+
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.route("https://www.youtube.com/**", lambda route: route.abort())
+        page.goto(study_desk_server)
+        playwright.expect(page.get_by_role("heading", name="Binary Search", exact=True).first).to_be_visible()
+        playwright.expect(page.locator("header").get_by_text("100% Completed")).to_be_visible()
+        footer = page.locator("footer.study-momentum")
+        playwright.expect(footer.get_by_text("Study plan complete", exact=True)).to_be_visible()
+        playwright.expect(footer.get_by_text("Up next", exact=True)).to_have_count(0)
+        playwright.expect(footer.get_by_role("button", name="Continue", exact=True)).to_have_count(0)
+        browser.close()

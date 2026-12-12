@@ -542,6 +542,7 @@ export const App: React.FC = () => {
   };
 
   const allAllocs = useMemo(() => schedule?.days?.flatMap((d) => d.allocations) || [], [schedule]);
+  const planComplete = allAllocs.length > 0 && allAllocs.every((item) => item.is_completed);
   const computedPct = allAllocs.length > 0
     ? Math.round((allAllocs.filter((a) => a.is_completed).length / allAllocs.length) * 100)
     : 0;
@@ -555,7 +556,7 @@ export const App: React.FC = () => {
   const nextAllocation = preferLessonRange
     ? allAllocs.find((item) => item.lesson_id === followingLesson?.id && !item.is_completed && !item.is_skipped)
     : allAllocs.slice(currentAllocationIndex + 1).find((item) => !item.is_completed && !item.is_skipped);
-  const nextLesson = preferLessonRange ? followingLesson
+  const nextLesson = planComplete ? undefined : preferLessonRange ? followingLesson
     : nextAllocation ? lessons.find((lesson) => lesson.id === nextAllocation.lesson_id)
     : !activeAlloc ? followingLesson : undefined;
   const readingHeadings = useMemo(() => extractMarkdownHeadings(notes?.content_markdown ?? ''), [notes?.content_markdown]);
@@ -1295,13 +1296,13 @@ export const App: React.FC = () => {
                 )}
               </div>
             </div>
-            {activeLesson && (activeAlloc || nextLesson) && (
+            {activeLesson && (activeAlloc || nextLesson || planComplete) && (
               <footer className="study-momentum no-print">
                 <div className="min-w-0">
                   {nextLesson && <><span>Up next</span><strong title={nextLesson.title}>{nextLesson.title}</strong></>}
-                  {!nextLesson && activeAlloc?.is_completed && <strong>Study plan complete</strong>}
+                  {!nextLesson && (planComplete || activeAlloc?.is_completed) && <strong>Study plan complete</strong>}
                 </div>
-                {(!activeAlloc?.is_completed || nextLesson) && (
+                {!planComplete && (!activeAlloc?.is_completed || nextLesson) && (
                   <button type="button" className="study-primary shrink-0" onClick={completeAndContinue} disabled={completing}>
                     {endedRange === playbackRange && nextLesson && nextLesson.id !== activeLesson.id
                       ? 'Next topic'
