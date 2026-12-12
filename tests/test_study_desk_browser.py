@@ -844,3 +844,44 @@ def test_player_keeps_the_same_position_across_focus_and_video_visibility(study_
         assert page.evaluate("players.at(-1).end") == 1500
         assert page.evaluate("players.length === 3")
         browser.close()
+
+
+def test_new_citation_wins_while_retry_player_is_loading(study_desk_server, isolate_runtime_paths):
+    with closing(init_connection(isolate_runtime_paths["db_path"])) as conn:
+        conn.execute("UPDATE notes SET content_markdown='Start [00:12]. Comparison [00:42].' WHERE lesson_id='desk-0'")
+        conn.commit()
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.clock.install()
+        page.add_init_script("""
+            window.starts = [];
+            window.plays = [];
+            window.YT = {Player: class {
+                constructor(_, options) {
+                    this.time = options.playerVars.start;
+                    starts.push(this.time);
+                    window.ready = () => options.events.onReady({target: this});
+                    if (starts.length === 1) setTimeout(window.ready, 0);
+                }
+                getPlayerState() { return 3; }
+                setPlaybackRate() {}
+                seekTo(seconds) { this.time = seconds; }
+                playVideo() { plays.push(this.time); }
+                pauseVideo() {}
+                destroy() {}
+            }};
+        """)
+        page.goto(study_desk_server)
+        page.get_by_role("button", name="▶ 00:12", exact=True).click()
+        page.clock.fast_forward(12500)
+        page.get_by_role("button", name="Retry in Study Desk").click()
+        page.wait_for_function("starts.length === 2")
+        page.get_by_role("button", name="▶ 00:42", exact=True).click()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=True)).to_have_attribute(
+            "href", "https://www.youtube.com/watch?v=deskvid0000&t=42s"
+        )
+        page.evaluate("plays.length = 0; ready()")
+        assert page.evaluate("starts") == [0, 12]
+        assert page.evaluate("plays") == [42]
+        browser.close()

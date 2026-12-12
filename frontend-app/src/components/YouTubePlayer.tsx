@@ -156,12 +156,13 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
             try {
               if (playbackSpeed) ev.target.setPlaybackRate(playbackSpeed);
               if (!isVisible.current) return;
-              if (freshStart !== null) {
-                ev.target.playVideo();
-              } else if (pendingSeekRef.current !== null) {
+              // A newer citation may arrive while the retry iframe is loading.
+              if (pendingSeekRef.current !== null) {
                 ev.target.seekTo(pendingSeekRef.current, true);
-                ev.target.playVideo();
                 pendingSeekRef.current = null;
+                ev.target.playVideo();
+              } else if (freshStart !== null) {
+                ev.target.playVideo();
               }
             } catch {
               // ignore
