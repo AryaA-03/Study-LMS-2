@@ -559,6 +559,10 @@ export const App: React.FC = () => {
   const nextLesson = planComplete ? undefined : preferLessonRange ? followingLesson
     : nextAllocation ? lessons.find((lesson) => lesson.id === nextAllocation.lesson_id)
     : !activeAlloc ? followingLesson : undefined;
+  const resumeAllocation = !planComplete && activeAlloc?.is_completed && !nextLesson
+    ? allAllocs.find((item) => !item.is_completed && !item.is_skipped)
+    : undefined;
+  const resumeLesson = resumeAllocation && lessons.find((lesson) => lesson.id === resumeAllocation.lesson_id && !lesson.is_excluded);
   const readingHeadings = useMemo(() => extractMarkdownHeadings(notes?.content_markdown ?? ''), [notes?.content_markdown]);
   const hasVideo = !!(activeLesson?.video_id || activeLesson?.video_url);
 
@@ -1300,7 +1304,8 @@ export const App: React.FC = () => {
               <footer className="study-momentum no-print">
                 <div className="min-w-0">
                   {nextLesson && <><span>Up next</span><strong title={nextLesson.title}>{nextLesson.title}</strong></>}
-                  {!nextLesson && (planComplete || activeAlloc?.is_completed) && <strong>Study plan complete</strong>}
+                  {planComplete && <strong>Study plan complete</strong>}
+                  {!planComplete && !nextLesson && activeAlloc?.is_completed && <strong>Session complete</strong>}
                 </div>
                 {!planComplete && (!activeAlloc?.is_completed || nextLesson) && (
                   <button type="button" className="study-primary shrink-0" onClick={completeAndContinue} disabled={completing}>
@@ -1308,6 +1313,12 @@ export const App: React.FC = () => {
                       ? 'Next topic'
                       : activeAlloc?.is_completed || !activeAlloc ? 'Continue' : nextLesson ? 'Mark Complete & Continue' : 'Mark Complete'}
                     {nextLesson ? <ArrowRight size={15} aria-hidden="true" /> : <CheckCircle2 size={15} aria-hidden="true" />}
+                  </button>
+                )}
+                {resumeLesson && resumeAllocation && (
+                  <button type="button" className="study-primary shrink-0"
+                    onClick={() => selectLesson(resumeLesson, resumeAllocation)}>
+                    Resume study plan <ArrowRight size={15} aria-hidden="true" />
                   </button>
                 )}
                 {activeAlloc?.is_completed && <button type="button" className="study-icon-button" title="Mark incomplete"

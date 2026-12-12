@@ -691,3 +691,57 @@ def test_completed_plan_does_not_suggest_a_completed_lesson_after_mastery(study_
         playwright.expect(footer.get_by_text("Up next", exact=True)).to_have_count(0)
         playwright.expect(footer.get_by_role("button", name="Continue", exact=True)).to_have_count(0)
         browser.close()
+
+
+def test_completed_last_lesson_can_resume_an_unfinished_plan(study_desk_server, isolate_runtime_paths):
+    with closing(init_connection(isolate_runtime_paths["db_path"])) as conn:
+        conn.execute("UPDATE schedule_allocations SET is_completed=1 WHERE lesson_id='desk-1'")
+        conn.commit()
+
+    def allocation_state(page):
+        schedule = page.request.get(f"{study_desk_server}/api/courses/desk/schedule").json()
+        return [
+            (item["id"], item["lesson_id"], day["date"], item["is_completed"])
+            for day in schedule["days"]
+            for item in day["allocations"]
+        ]
+
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.route("https://www.youtube.com/**", lambda route: route.abort())
+        page.goto(study_desk_server)
+        rail = page.locator("aside").first
+        footer = page.locator("footer.study-momentum")
+
+        def select_completed_last_lesson():
+            rail.get_by_role("button", name="Virtual Memory", exact=True).click()
+            playwright.expect(page.get_by_role("heading", name="Virtual Memory", exact=True)).to_be_visible()
+
+        before = allocation_state(page)
+        assert [(lesson, done) for _, lesson, _, done in before] == [("desk-0", False), ("desk-1", True)]
+        for _ in range(2):
+            select_completed_last_lesson()
+            playwright.expect(page.locator("header").get_by_text("50% Completed")).to_be_visible()
+            playwright.expect(footer.get_by_text("Study plan complete", exact=True)).to_have_count(0)
+            playwright.expect(footer.get_by_text("Session complete", exact=True)).to_be_visible()
+            playwright.expect(footer.get_by_role("button", name="Resume study plan")).to_be_visible()
+            assert allocation_state(page) == before
+            page.reload()
+
+        select_completed_last_lesson()
+        footer.get_by_role("button", name="Resume study plan").click()
+        playwright.expect(page.get_by_role("heading", name="Binary Search", exact=True)).to_be_visible()
+        playwright.expect(page.locator("header").get_by_text("50% Completed")).to_be_visible()
+        assert allocation_state(page) == before
+        footer.get_by_role("button", name="Mark Complete", exact=True).click()
+        playwright.expect(page.locator("header").get_by_text("100% Completed")).to_be_visible()
+        playwright.expect(footer.get_by_text("Study plan complete", exact=True)).to_be_visible()
+        select_completed_last_lesson()
+        playwright.expect(footer.get_by_text("Study plan complete", exact=True)).to_be_visible()
+        page.reload()
+        select_completed_last_lesson()
+        playwright.expect(footer.get_by_text("Study plan complete", exact=True)).to_be_visible()
+        playwright.expect(footer.get_by_role("button", name="Resume study plan")).to_have_count(0)
+        assert allocation_state(page) == [(alloc, lesson, when, True) for alloc, lesson, when, _ in before]
+        browser.close()
