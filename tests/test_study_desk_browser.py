@@ -745,3 +745,102 @@ def test_completed_last_lesson_can_resume_an_unfinished_plan(study_desk_server, 
         playwright.expect(footer.get_by_role("button", name="Resume study plan")).to_have_count(0)
         assert allocation_state(page) == [(alloc, lesson, when, True) for alloc, lesson, when, _ in before]
         browser.close()
+
+
+def test_player_keeps_the_same_position_across_focus_and_video_visibility(study_desk_server, isolate_runtime_paths):
+    with closing(init_connection(isolate_runtime_paths["db_path"])) as conn:
+        conn.execute("UPDATE lessons SET end_sec=900, raw_duration_sec=900 WHERE id='desk-0'")
+        conn.execute("UPDATE schedule_allocations SET allocated_end_sec=750, split_count=2 WHERE lesson_id='desk-0'")
+        conn.execute(
+            "INSERT INTO schedule_allocations (id,course_id,lesson_id,scheduled_date,split_index,split_count,"
+            "allocated_start_sec,allocated_end_sec,effective_minutes) "
+            "SELECT 'later-binary',course_id,lesson_id,scheduled_date,1,2,750,900,2.5 "
+            "FROM schedule_allocations WHERE lesson_id='desk-0'"
+        )
+        conn.execute(
+            "UPDATE lessons SET video_id='deskvid0000', start_sec=900, end_sec=1500 WHERE id='desk-1'"
+        )
+        conn.execute(
+            "UPDATE schedule_allocations SET allocated_start_sec=900, allocated_end_sec=1500 WHERE lesson_id='desk-1'"
+        )
+        conn.execute(
+            "UPDATE notes SET content_markdown='Sorted intervals [10:20]. Further comparisons [11:00].' "
+            "WHERE lesson_id='desk-0'"
+        )
+        conn.commit()
+
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.route("https://www.youtube.com/**", lambda route: route.abort())
+        page.clock.install()
+        page.add_init_script("""
+            window.players = [];
+            window.commands = [];
+            window.YT = {Player: class {
+                constructor(_, options) {
+                    this.time = options.playerVars.start;
+                    this.state = 2;
+                    this.start = this.time;
+                    this.end = options.playerVars.end;
+                    players.push(this);
+                    setTimeout(() => options.events.onReady({target: this}), 0);
+                }
+                getPlayerState() { return this.state; }
+                getCurrentTime() { return this.time; }
+                setPlaybackRate() {}
+                seekTo(seconds) { this.time = seconds; commands.push(['seek', seconds]); }
+                playVideo() { this.state = 1; commands.push(['play', this.time]); }
+                pauseVideo() { this.state = 2; commands.push(['pause', this.time]); }
+                destroy() { this.destroyed = true; }
+            }};
+        """)
+        page.goto(study_desk_server)
+        page.get_by_role("button", name="▶ 10:20", exact=True).click()
+        page.wait_for_function("commands.some(([action, sec]) => action === 'play' && sec === 620)")
+        page.evaluate("players.at(-1).time = 640")
+        page.clock.fast_forward(500)
+        page.get_by_title("Toggle Focus Reader Mode (F)").click()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=True)).to_be_hidden()
+        page.wait_for_function("players.at(-1).state === 2")
+        page.get_by_title("Toggle Focus Reader Mode (F)").click()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=True)).to_be_visible()
+        page.clock.fast_forward(500)
+        assert page.evaluate("players.at(-1).time") == 640
+        assert page.evaluate("players.at(-1).state") == 1
+
+        page.evaluate("players.at(-1).time = 650; players.at(-1).state = 2")
+        page.clock.fast_forward(500)
+        page.get_by_role("button", name="Hide Video", exact=True).click()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=True)).to_be_hidden()
+        page.get_by_role("button", name="Show Video", exact=True).click()
+        playwright.expect(page.get_by_role("link", name="Open on YouTube", exact=True)).to_be_visible()
+        page.clock.fast_forward(500)
+        assert page.evaluate("players.at(-1).time") == 650
+        assert page.evaluate("players.at(-1).state") == 2
+
+        page.evaluate("players.at(-1).state = 1")
+        page.get_by_role("button", name="Hide Video", exact=True).click()
+        page.evaluate("commands.length = 0")
+        page.get_by_role("button", name="▶ 11:00", exact=True).click()
+        page.wait_for_function("commands.some(([action, sec]) => action === 'play' && sec === 660)")
+        assert page.evaluate("commands") == [["seek", 660], ["play", 660]]
+        assert page.evaluate("players.at(-1).time") == 660
+
+        page.get_by_role("button", name="Hide Video", exact=True).click()
+        rail = page.locator("aside").first
+        rail.get_by_role("button", name="Binary Search", exact=True).last.click()
+        page.wait_for_function("players.length === 1 && players[0].destroyed")
+        page.get_by_role("button", name="Show Video", exact=True).click()
+        page.wait_for_function("players.at(-1).start === 750 && players.at(-1).time === 750")
+        assert page.evaluate("players.at(-1).end") == 900
+
+        page.get_by_role("button", name="Hide Video", exact=True).click()
+        rail.get_by_role("button", name="Virtual Memory", exact=True).click()
+        playwright.expect(page.get_by_role("heading", name="Virtual Memory", exact=True)).to_be_visible()
+        page.wait_for_function("players.length === 2 && players[1].destroyed")
+        page.get_by_role("button", name="Show Video", exact=True).click()
+        page.wait_for_function("players.at(-1).start === 900 && players.at(-1).time === 900")
+        assert page.evaluate("players.at(-1).end") == 1500
+        assert page.evaluate("players.length === 3")
+        browser.close()

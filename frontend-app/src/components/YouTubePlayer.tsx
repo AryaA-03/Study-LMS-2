@@ -9,6 +9,7 @@ declare global {
 }
 
 interface YouTubePlayerProps {
+  visible?: boolean;
   videoId?: string | null;
   videoUrl?: string | null;
   startSec?: number;
@@ -47,6 +48,7 @@ export function extractVideoId(videoId?: string | null, videoUrl?: string | null
 }
 
 export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
+  visible: paneVisible = true,
   videoId,
   videoUrl,
   startSec = 0,
@@ -65,6 +67,9 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
   const requestedTimeRef = useRef(startSec);
   const freshStartRef = useRef<number | null>(null);
   const reachedEndRef = useRef(false);
+  const isVisible = useRef(paneVisible);
+  isVisible.current = paneVisible;
+  const hiddenPlayback = useRef<{ wasPlaying: boolean; seek: typeof seekRequest } | null>(null);
   const rangeEndCallback = useRef(onRangeEnd);
   rangeEndCallback.current = onRangeEnd;
 
@@ -150,6 +155,7 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
             readyRef.current = true;
             try {
               if (playbackSpeed) ev.target.setPlaybackRate(playbackSpeed);
+              if (!isVisible.current) return;
               if (freshStart !== null) {
                 ev.target.playVideo();
               } else if (pendingSeekRef.current !== null) {
@@ -183,6 +189,7 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
   useEffect(() => destroyPlayer, []);
 
   useEffect(() => {
+    if (!paneVisible) return;
     const timer = window.setInterval(() => {
       try {
         const player = readyRef.current ? playerRef.current : null;
@@ -212,7 +219,7 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
       }
     }, 250);
     return () => window.clearInterval(timer);
-  }, [endSec, startSec, onTimeUpdate]);
+  }, [paneVisible, endSec, startSec, onTimeUpdate]);
 
   useEffect(() => {
     if (playerRef.current && readyRef.current && playbackSpeed) {
@@ -225,7 +232,25 @@ export const YouTubePlayer: React.FC<YouTubePlayerProps> = ({
   }, [playbackSpeed]);
 
   useEffect(() => {
-    if (!seekRequest) return;
+    const player = readyRef.current ? playerRef.current : null;
+    try {
+      if (!paneVisible) {
+        hiddenPlayback.current ??= { wasPlaying: player?.getPlayerState() === 1, seek: seekRequest };
+        attemptRef.current = null;
+        pendingSeekRef.current = null;
+        player?.pauseVideo();
+        return;
+      }
+      const hidden = hiddenPlayback.current;
+      hiddenPlayback.current = null;
+      if (hidden?.wasPlaying && hidden.seek === seekRequest) player?.playVideo();
+    } catch {
+      // The frame may no longer be available.
+    }
+  }, [paneVisible, seekRequest]);
+
+  useEffect(() => {
+    if (!seekRequest || !isVisible.current) return;
     reachedEndRef.current = false;
     startAttempt(seekRequest.sec);
     if (embedError) {

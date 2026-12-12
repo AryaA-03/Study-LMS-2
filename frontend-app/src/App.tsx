@@ -86,6 +86,7 @@ export const App: React.FC = () => {
   const [rightWidth, setRightWidth] = useState<number>(() => Number(safeStorageGet('lms-right-w')) || 370);
   const [videoHeightPct, setVideoHeightPct] = useState<number>(() => Number(safeStorageGet('lms-vid-h')) || 38);
   const [videoHidden, setVideoHidden] = useState(false);
+  const mountedVideoRange = useRef<string | null>(null);
   const [studioTab, setStudioTab] = useState<StudioTab>('ask');
   const [focusReader, setFocusReader] = useState(false);
   const [activeVideoSec, setActiveVideoSec] = useState(0);
@@ -569,6 +570,9 @@ export const App: React.FC = () => {
   const playingStart = (preferLessonRange ? activeLesson?.start_sec : activeAlloc?.allocated_start_sec ?? activeLesson?.start_sec) ?? 0;
   const playingEnd = preferLessonRange ? activeLesson?.end_sec : activeAlloc?.allocated_end_sec ?? activeLesson?.end_sec;
   const playbackRange = `${activeLesson?.id ?? ''}:${playingStart}:${playingEnd ?? ''}`;
+  const videoVisible = hasVideo && !videoHidden && !focusReader;
+  if (videoVisible) mountedVideoRange.current = playbackRange;
+  else if (!hasVideo || mountedVideoRange.current !== playbackRange) mountedVideoRange.current = null;
 
   const completeAndContinue = async () => {
     if (!activeCourseId || completing) return;
@@ -947,14 +951,16 @@ export const App: React.FC = () => {
           {/* ZONE 2: CENTER STUDY STAGE (Top Video + Draggable Horizontal Divider + Bottom Pre-Made Notes!) */}
           <main ref={centerRef} className="study-main flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
             {/* Top Video Pane */}
-            {hasVideo && !videoHidden && !focusReader && (
+            {mountedVideoRange.current === playbackRange && (
               <div
+                hidden={!videoVisible}
                 style={{ height: `${videoHeightPct}%` }}
                 className="study-video no-print min-h-[180px] max-h-[55vh] shrink-0 p-3"
               >
                 <div className="mx-auto h-full max-w-4xl">
                   <YouTubePlayer
                     key={playbackRange}
+                    visible={videoVisible}
                     videoId={activeLesson?.video_id}
                     videoUrl={activeLesson?.video_url}
                     startSec={playingStart}
